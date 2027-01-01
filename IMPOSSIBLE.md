@@ -22,3 +22,10 @@ Every entry logs: **target capability**, **exact verification check**, **empiric
 * **Goal:** Maintain continuous 1 Hz GPS + ambient-dB breadcrumb recording for 45+ minutes when a rescuer locks their phone screen in zero cell coverage.
 * **Known Platform Wall:** Mobile Safari/Chrome throttle `Geolocation.watchPosition` and Web Audio `AudioContext` when backgrounded/locked; Wake Lock API (`navigator.wakeLock`) + active media/PWA foregrounding mitigations to be empirically measured on real iOS/Android hardware.
 * **Status:** Scheduled Day 4–5.
+
+### 4. Browser-Only Phone-to-Phone Wi-Fi Hotspot Multi-Hop Mesh ("Starlink for Phones")
+* **Goal:** Chain ordinary unmodified smartphones via browser-controlled Wi-Fi hotspot relays to extend internet coverage across a 4 km canyon without dedicated radio hardware.
+* **Root Cause (`browser-platform-limit`):** Neither iOS Safari nor Android Chrome exposes programmatic Wi-Fi Direct / hotspot tethering / multi-hop routing APIs to web apps.
+* **100x Architectural Workaround Built Instead:**
+  1. **3D DEM Starlink Mini / Mobile Hotspot Ridge-Relay Optimizer (`relayOptimizer.ts`):** Computes the single optimal accessible ridge coordinate that maximizes line-of-sight RF coverage over active POA probability mass.
+  2. **160-Byte Starlink Direct-to-Cell / Satellite SMS Micro-Packet (`PF1:` codec):** Compresses GPS, cleared POD breadcrumb deltas, ambient dB, and TDOA peak into one checksum-verified SMS string (`<= 160` bytes) that works over native 2026 satellite-SMS hardware (Starlink Direct-to-Cell / Apple Satellite / Garmin inReach) plus offline IndexedDB delay-tolerant store-and-forward sync when crossing a relay ridge!

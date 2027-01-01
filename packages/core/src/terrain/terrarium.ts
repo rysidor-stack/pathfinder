@@ -378,7 +378,7 @@ export async function fetchTerrariumTerrainGrid(params: {
       const url = `${TERRARIUM_BASE_URL}/${key}.png`;
       tileFetches.push(
         (async () => {
-          const res = await fetchFn(url);
+          const res = await fetchFn(url, { signal: AbortSignal.timeout(5000) });
           if (!res.ok) {
             throw new Error(`Failed to fetch AWS Terrarium tile ${key}: HTTP ${res.status}`);
           }

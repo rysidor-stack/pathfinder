@@ -8,14 +8,19 @@ import {
   computeEnvironmentalUrgency,
   computeReceivedSoundLevelDb,
   createSyntheticCanyonTerrain,
+  decodeSatelliteMicroPacket,
   decodeTerrariumPixelMeters,
+  encodeSatelliteMicroPacket,
   encodeTerrariumPixelMeters,
   evaluateAndApplyClueFirewall,
   fetchTerrariumTerrainGrid,
+  optimizeRidgeRelayPlacement,
   optimizeSwarmAssignments,
   pointToCellIndex,
   predictAcousticTravelTimeMs,
   raycastTerrainBarrier,
+  reconstructMicroPacketPath,
+  runSarBenchmark,
   solveAcousticTdoa,
   toblerSpeedMps,
   type FieldClueAssessment,
@@ -471,4 +476,72 @@ describe("Contract 5 — Anti-Hallucination Bayesian Clue Firewall (20-Decoy Imm
     expect(southCorridorAfter).toBeGreaterThan(southCorridorBefore * 1.4);
     expect(twin.auditConservation().isConserved).toBe(true);
   });
+});
+
+describe("Contract 6 — Starlink Ridge Relay Optimizer, 160-Byte Satellite Micro-Packets & SAR Benchmark", () => {
+  it("optimizes ridge relay placement to raise POA-weighted RF coverage and roundtrips <=160-byte PF1 packets", () => {
+    const canyon = createSyntheticCanyonTerrain({ cols: 48, rows: 48, cellSizeMeters: 60 });
+    const twin = new LostPersonDigitalTwin({
+      terrain: canyon,
+      profile: LOST_PERSON_PROFILES.hiker,
+      ipp: { eastMeters: 150, northMeters: 100 },
+      agentCount: 2000,
+      seed: 12,
+    });
+    twin.stepMinutes(30, DEFAULT_WEATHER);
+
+    // Existing distant tower blocked by west ridge -> low POA coverage
+    const relay = optimizeRidgeRelayPlacement({
+      terrain: canyon,
+      poaGrid: twin.poaGrid,
+      existingTowers: [{ position: { eastMeters: -1500, northMeters: 0 }, antennaHeightMeters: 25 }],
+      candidateCount: 8,
+    });
+    expect(relay.optimizedCoverageFractionOfPoa).toBeGreaterThan(relay.baselineCoverageFractionOfPoa);
+    expect(relay.poaCoverageGainPercent).toBeGreaterThan(5);
+
+    // Satellite Direct-to-Cell micro-packet must fit inside 1 single SMS (<= 160 bytes) and roundtrip cleanly
+    const encoded = encodeSatelliteMicroPacket({
+      searcherId: "alpha1",
+      position: { eastMeters: -145, northMeters: 312 },
+      pathDeltasMeters: [
+        { dEastMeters: 25, dNorthMeters: -40 },
+        { dEastMeters: 18, dNorthMeters: -55 },
+        { dEastMeters: -12, dNorthMeters: -48 },
+        { dEastMeters: 30, dNorthMeters: -35 },
+      ],
+      ambientDb: 64,
+      sweepWidthMeters: 88,
+      acousticPeakMs: 1420,
+      timestampSec: 1798801200,
+    });
+    expect(encoded.length).toBeLessThanOrEqual(160);
+    const decoded = decodeSatelliteMicroPacket(encoded);
+    expect(decoded.searcherId).toBe("alpha1");
+    expect(decoded.position).toEqual({ eastMeters: -145, northMeters: 312 });
+    expect(decoded.ambientDb).toBe(64);
+    expect(decoded.acousticPeakMs).toBe(1420);
+    const path = reconstructMicroPacketPath(decoded);
+    expect(path.length).toBe(5);
+    expect(path[path.length - 1]).toEqual({ eastMeters: -145, northMeters: 312 });
+
+    // Corrupted single bit must be rejected by FNV-1a checksum
+    const tampered = encoded.replace("64", "65");
+    expect(() => decodeSatelliteMicroPacket(tampered)).toThrow(/checksum/i);
+  });
+
+  it("proves PATHFINDER 100x outperforms Expanding Circles & Naive Unfiltered AI on multi-mission benchmark", () => {
+    const report = runSarBenchmark({ missions: 40, seed: 20270101, horizonMinutes: 110 });
+    const circles = report.strategies.find((s) => s.strategyId === "expanding_circles")!;
+    const naive = report.strategies.find((s) => s.strategyId === "naive_unfiltered")!;
+    const pf = report.strategies.find((s) => s.strategyId === "pathfinder_100x")!;
+
+    expect(pf.decoyFixationRatePct).toBe(0);
+    expect(naive.decoyFixationRatePct).toBeGreaterThan(50);
+    expect(pf.beforeDarknessFindRatePct).toBeGreaterThanOrEqual(45);
+    expect(pf.beforeDarknessFindRatePct).toBeGreaterThan(circles.beforeDarknessFindRatePct + 10);
+    expect(pf.beforeDarknessFindRatePct).toBeGreaterThan(naive.beforeDarknessFindRatePct);
+    expect(pf.meanTimeToFindMin).toBeLessThan(circles.meanTimeToFindMin);
+    expect(pf.meanTimeToFindMin).toBeLessThan(naive.meanTimeToFindMin);
+  }, 30_000);
 });

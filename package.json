@@ -12,11 +12,15 @@
     "node": ">=22.0.0"
   },
   "scripts": {
-    "typecheck": "npm run typecheck --workspace=@pathfinder/core",
+    "typecheck": "npm run typecheck --workspace=@pathfinder/core && npm run typecheck --workspace=@pathfinder/server && npm run typecheck --workspace=@pathfinder/web",
     "test": "npm run test --workspace=@pathfinder/core",
     "verify:contracts": "npm run verify:contracts --workspace=@pathfinder/core",
     "verify:mutants": "npm run verify:mutants --workspace=@pathfinder/core",
-    "verify:all": "npm run typecheck && npm run verify:contracts && npm run verify:mutants"
+    "verify:all": "npm run typecheck && npm run verify:contracts && npm run verify:mutants",
+    "build": "npm run build --workspace=@pathfinder/web",
+    "start": "npm run start --workspace=@pathfinder/server",
+    "dev:server": "npm run dev --workspace=@pathfinder/server",
+    "dev:web": "npm run dev --workspace=@pathfinder/web"
   },
   "devDependencies": {
     "tsx": "^4.19.3",

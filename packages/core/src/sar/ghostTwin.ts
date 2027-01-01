@@ -377,11 +377,15 @@ export class LostPersonDigitalTwin {
   /**
    * Re-weights particles using a multiplicative Bayesian likelihood function
    * (used by both Distributed Acoustic TDOA Triangulation and the Calibrated Clue Firewall).
+   * Automatically executes textbook Systematic Importance Resampling (SIR) when
+   * Effective Sample Size (ESS) drops below 35% of `agentCount` so the 3D particle cloud
+   * visibly collapses onto the posterior without losing probability conservation.
    * Returns exact Total Variation Shift in [0, 1].
    */
   applyLikelihoodField(
     likelihoodFn: (eastMeters: number, northMeters: number, headingRad: number) => number,
-    exitedLikelihood = 1.0
+    exitedLikelihood = 1.0,
+    options?: { resampleJitterMeters?: number }
   ): { totalVariationShift: number } {
     const prevPoa = new Float64Array(this.poaGrid);
     const prevExited = this._exitedProbability;
@@ -403,11 +407,69 @@ export class LostPersonDigitalTwin {
 
     this.rebuildAndNormalizePoa();
 
+    // Check Effective Sample Size (ESS = 1 / sum(w_i^2)); run SIR when posterior concentrated sharply
+    let sumW2 = 0;
+    for (let i = 0; i < this.agentCount; i++) {
+      const w = this.weight[i] ?? 0;
+      sumW2 += w * w;
+    }
+    const ess = sumW2 > 0 ? 1 / sumW2 : this.agentCount;
+    if (ess < this.agentCount * 0.35) {
+      this.systematicResample(options?.resampleJitterMeters ?? 14);
+      this.rebuildAndNormalizePoa();
+    }
+
     let l1 = Math.abs(this._exitedProbability - prevExited);
     for (let k = 0; k < this.poaGrid.length; k++) {
       l1 += Math.abs((this.poaGrid[k] ?? 0) - (prevPoa[k] ?? 0));
     }
     return { totalVariationShift: 0.5 * l1 };
+  }
+
+  /**
+   * Textbook Systematic Importance Resampling (SIR) with mild roughening jitter so
+   * collapsed posterior clouds remain physically smooth and numerically conserved.
+   */
+  private systematicResample(jitterMeters: number): void {
+    const n = this.agentCount;
+    const newEast = new Float32Array(n);
+    const newNorth = new Float32Array(n);
+    const newHeading = new Float32Array(n);
+    const newSheltered = new Uint8Array(n);
+    const newExited = new Uint8Array(n);
+
+    const minE = this.terrain.minEastMeters;
+    const maxE = minE + this.terrain.cols * this.terrain.cellSizeMeters;
+    const minN = this.terrain.minNorthMeters;
+    const maxN = minN + this.terrain.rows * this.terrain.cellSizeMeters;
+
+    const step = 1 / n;
+    const u0 = this.rng() * step;
+    let cdf = this.weight[0] ?? 0;
+    let src = 0;
+
+    for (let i = 0; i < n; i++) {
+      const u = u0 + i * step;
+      while (u > cdf && src < n - 1) {
+        src++;
+        cdf += this.weight[src] ?? 0;
+      }
+      const isOut = this.exited[src] === 1;
+      const e = (this.east[src] ?? 0) + (isOut ? 0 : gaussianNoise(this.rng) * jitterMeters);
+      const no = (this.north[src] ?? 0) + (isOut ? 0 : gaussianNoise(this.rng) * jitterMeters);
+      newEast[i] = e;
+      newNorth[i] = no;
+      newHeading[i] = this.headingRad[src] ?? 0;
+      newSheltered[i] = this.sheltered[src] ?? 0;
+      newExited[i] = isOut || e < minE || e >= maxE || no < minN || no >= maxN ? 1 : 0;
+    }
+
+    this.east.set(newEast);
+    this.north.set(newNorth);
+    this.headingRad.set(newHeading);
+    this.sheltered.set(newSheltered);
+    this.exited.set(newExited);
+    this.weight.fill(1 / n);
   }
 
   /**

@@ -1,0 +1,9 @@
+{
+  "name": "PATHFINDER — Search & Rescue Field Swarm",
+  "short_name": "PATHFINDER",
+  "start_url": "/field",
+  "display": "standalone",
+  "background_color": "#0E151B",
+  "theme_color": "#0E151B",
+  "description": "Backcountry SAR GPS, live ambient-dB acoustics, synchronized TDOA callouts, and 160-byte satellite micro-packets."
+}

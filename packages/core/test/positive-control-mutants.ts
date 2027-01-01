@@ -9,6 +9,8 @@ import {
   LostPersonDigitalTwin,
   computeReceivedSoundLevelDb,
   createSyntheticCanyonTerrain,
+  decodeSatelliteMicroPacket,
+  encodeSatelliteMicroPacket,
   evaluateAndApplyClueFirewall,
   predictAcousticTravelTimeMs,
   solveAcousticTdoa,
@@ -228,6 +230,31 @@ const mutants: MutantCheck[] = [
       return {
         caughtRed: res.verdict !== "quarantined_decoy" && res.totalVariationShift > 0.1,
         detail: `mutant verdict=${res.verdict}, totalVariationShift=${res.totalVariationShift}`,
+      };
+    },
+  },
+  {
+    id: "M7-corrupted-satellite-micropacket",
+    description: "Tampering 1 digit in a 160-byte PF1 satellite SMS packet must fail FNV-1a checksum gate",
+    verifyMutantIsCaught: () => {
+      const pkt = encodeSatelliteMicroPacket({
+        searcherId: "bravo2",
+        position: { eastMeters: 120, northMeters: -340 },
+        pathDeltasMeters: [{ dEastMeters: 30, dNorthMeters: -25 }],
+        ambientDb: 48,
+        sweepWidthMeters: 110,
+        timestampSec: 1798802000,
+      });
+      const corrupted = pkt.replace("120", "129");
+      let threw = false;
+      try {
+        decodeSatelliteMicroPacket(corrupted);
+      } catch {
+        threw = true;
+      }
+      return {
+        caughtRed: threw,
+        detail: `corrupted packet length=${pkt.length}B, rejected=${threw}`,
       };
     },
   },
