@@ -1,55 +1,123 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { HqCommandView } from "./components/HqCommandView.js";
 import { MobileFieldView } from "./components/MobileFieldView.js";
 import type { MissionState, PresetSummary, ServerStatus } from "./types.js";
+
+function readMissionIdFromUrl(): string | null {
+  const raw = new URLSearchParams(window.location.search).get("mission");
+  const trimmed = raw?.trim();
+  return trimmed && trimmed.length > 0 ? trimmed : null;
+}
+
+// Deduplicate fresh isolated mission creation under React.StrictMode double-mount
+let inFlightFreshMission: Promise<MissionState> | null = null;
+
+function createIsolatedMission(): Promise<MissionState> {
+  if (!inFlightFreshMission) {
+    inFlightFreshMission = fetch("/api/missions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ presetId: "henry_coe" }),
+    })
+      .then(async (res) => {
+        if (!res.ok) {
+          throw new Error(`Isolated mission creation returned ${res.status}`);
+        }
+        return (await res.json()) as MissionState;
+      })
+      .catch((err) => {
+        inFlightFreshMission = null;
+        throw err;
+      });
+  }
+  return inFlightFreshMission;
+}
 
 export const App: React.FC = () => {
   const [route, setRoute] = useState<"hq" | "field">(() =>
     window.location.pathname.startsWith("/field") ? "field" : "hq"
   );
-  const [missionId] = useState(() => {
-    const p = new URLSearchParams(window.location.search).get("mission");
-    return p || "alpha";
-  });
+  const [missionId, setMissionId] = useState<string | null>(() => readMissionIdFromUrl());
   const [mission, setMission] = useState<MissionState | null>(null);
   const [presets, setPresets] = useState<PresetSummary[]>([]);
   const [status, setStatus] = useState<ServerStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const loadedMissionIdRef = useRef<string | null>(null);
 
   const navigate = useCallback(
     (next: "hq" | "field") => {
       setRoute(next);
-      const targetUrl = next === "field" ? `/field?mission=${encodeURIComponent(missionId)}` : "/";
+      const activeId = missionId ?? mission?.id;
+      const query = activeId ? `?mission=${encodeURIComponent(activeId)}` : "";
+      const targetUrl = next === "field" ? `/field${query}` : `/${query}`;
       window.history.pushState({}, "", targetUrl);
     },
-    [missionId]
+    [missionId, mission?.id]
   );
+
+  const handleMissionUpdate = useCallback((next: MissionState) => {
+    setMission(next);
+    if (next.id) {
+      loadedMissionIdRef.current = next.id;
+      setMissionId((prev) => {
+        if (prev === next.id) return prev;
+        const basePath = window.location.pathname.startsWith("/field") ? "/field" : "/";
+        window.history.replaceState({}, "", `${basePath}?mission=${encodeURIComponent(next.id)}`);
+        return next.id;
+      });
+    }
+  }, []);
 
   useEffect(() => {
     const onPop = () => {
       setRoute(window.location.pathname.startsWith("/field") ? "field" : "hq");
+      const urlId = readMissionIdFromUrl();
+      if (urlId) {
+        setMissionId(urlId);
+      }
     };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
   }, []);
 
+  // Boot or load mission state:
+  // - With ?mission=<id> in URL -> load that exact isolated/paired mission
+  // - Fresh visit with no ?mission= -> mint a private isolated mission ID via POST /api/missions
   useEffect(() => {
+    if (missionId && loadedMissionIdRef.current === missionId) {
+      return;
+    }
+
     let active = true;
-    let ws: WebSocket | null = null;
-    let reconnectTimer: number | null = null;
-    let reconnectAttempt = 0;
+
+    const loadMission = async (): Promise<MissionState> => {
+      if (missionId) {
+        const res = await fetch(`/api/missions/${encodeURIComponent(missionId)}/state`);
+        if (!res.ok) {
+          throw new Error(`Mission state returned ${res.status}`);
+        }
+        return (await res.json()) as MissionState;
+      }
+
+      const minted = await createIsolatedMission();
+      const basePath = window.location.pathname.startsWith("/field") ? "/field" : "/";
+      window.history.replaceState({}, "", `${basePath}?mission=${encodeURIComponent(minted.id)}`);
+      return minted;
+    };
 
     Promise.all([
-      fetch(`/api/missions/${encodeURIComponent(missionId)}/state`).then((r) => {
-        if (!r.ok) throw new Error(`Mission state returned ${r.status}`);
-        return r.json();
-      }),
+      loadMission(),
       fetch("/api/presets").then((r) => r.json()),
       fetch("/api/status").then((r) => r.json()),
     ])
       .then(([mData, pData, sData]) => {
         if (!active) return;
+        setError(null);
+        loadedMissionIdRef.current = mData.id;
         setMission(mData);
+        if (!missionId && mData.id) {
+          setMissionId(mData.id);
+        }
         setPresets(pData.presets ?? []);
         setStatus(sData);
       })
@@ -58,7 +126,20 @@ export const App: React.FC = () => {
         setError(err instanceof Error ? err.message : "Could not connect to PATHFINDER Command Server");
       });
 
-    // Live WebSocket with exponential backoff reconnect for spotty canyon connectivity
+    return () => {
+      active = false;
+    };
+  }, [missionId]);
+
+  // Live WebSocket subscribed strictly to this visitor's isolated mission ID
+  useEffect(() => {
+    if (!missionId) return;
+
+    let active = true;
+    let ws: WebSocket | null = null;
+    let reconnectTimer: number | null = null;
+    let reconnectAttempt = 0;
+
     const connectWs = () => {
       if (!active) return;
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
@@ -71,7 +152,7 @@ export const App: React.FC = () => {
       ws.onmessage = (evt) => {
         try {
           const msg = JSON.parse(String(evt.data)) as { type?: string; payload?: MissionState };
-          if (msg.type === "state" && msg.payload && active) {
+          if (msg.type === "state" && msg.payload && msg.payload.id === missionId && active) {
             setMission(msg.payload);
           }
         } catch {
@@ -129,7 +210,7 @@ export const App: React.FC = () => {
         >
           PATHFINDER
         </div>
-        <div>Loading live AWS Terrarium 3D elevation &amp; 10,000-agent Digital Twin...</div>
+        <div>Initializing isolated 3D elevation &amp; 10,000-agent Digital Twin...</div>
       </div>
     );
   }
@@ -138,7 +219,7 @@ export const App: React.FC = () => {
     <MobileFieldView
       mission={mission}
       status={status}
-      onMissionUpdate={setMission}
+      onMissionUpdate={handleMissionUpdate}
       onSwitchToHq={() => navigate("hq")}
     />
   ) : (
@@ -146,7 +227,7 @@ export const App: React.FC = () => {
       mission={mission}
       presets={presets}
       status={status}
-      onMissionUpdate={setMission}
+      onMissionUpdate={handleMissionUpdate}
       onSwitchToField={() => navigate("field")}
     />
   );

@@ -277,10 +277,15 @@ export class LostPersonDigitalTwin {
    * Applies Koopman's negative-search Bayesian erasure along a searcher's movement path:
    *   C = (pathLengthInCell * effectiveSweepWidthMeters) / cellArea
    *   POD = 1 - exp(-C)
+   * Samples segment midpoints (s = 0..steps-1, t = (s + 0.5) / steps) and normalizes the lateral
+   * Gaussian kernel weights across all cells in the swath at each sub-step so total swept area
+   * strictly conserves:
+   *   Σ(coverage * cellArea) === segLen * effectiveSweepWidthMeters
+   * (or exact disc area π * (W/2)^2 * 0.35 for stationary callouts with segLen < 1m).
    * Updates cumulativePos monotonically and re-normalizes remaining conditional POA so
    * sum(poaGrid) + exitedProbability === 1.000000.
    *
-   * Returns incremental Probability of Success (deltaPos) achieved by this segment.
+   * Returns incremental Probability of Success (deltaPos), swept cell count, and swept area (m²).
    */
   applyKoopmanSearchSegment(params: {
     from: LocalPointMeters;
@@ -288,11 +293,11 @@ export class LostPersonDigitalTwin {
     effectiveSweepWidthMeters: number;
     /** Optional max POD cap per single pass (default 0.92 realistic field cap) */
     maxPassPod?: number;
-  }): { deltaPos: number; cellsSwept: number } {
+  }): { deltaPos: number; cellsSwept: number; sweptAreaMeters2: number } {
     const { from, to, effectiveSweepWidthMeters } = params;
     const maxPassPod = params.maxPassPod ?? 0.92;
-    if (effectiveSweepWidthMeters <= 0.1) {
-      return { deltaPos: 0, cellsSwept: 0 };
+    if (!Number.isFinite(effectiveSweepWidthMeters) || effectiveSweepWidthMeters <= 0.1) {
+      return { deltaPos: 0, cellsSwept: 0, sweptAreaMeters2: 0 };
     }
 
     const dx = to.eastMeters - from.eastMeters;
@@ -300,22 +305,28 @@ export class LostPersonDigitalTwin {
     const segLen = Math.hypot(dx, dy);
     const cellArea = this.terrain.cellSizeMeters * this.terrain.cellSizeMeters;
 
-    // Accumulate effective swept coverage per cell (even a stationary callout covers a local disc!)
+    // Accumulate effective swept coverage per cell (even a stationary callout covers a local disc)
     const cellCoverage = new Map<number, number>();
+    const isStationary = segLen < 1;
     const halfWidth = effectiveSweepWidthMeters * 0.5;
     const sampleStep = Math.max(10, this.terrain.cellSizeMeters * 0.4);
-    const steps = Math.max(1, Math.ceil(segLen / sampleStep));
-    const stepLen = segLen / steps;
+    const steps = isStationary ? 1 : Math.max(1, Math.ceil(segLen / sampleStep));
+    const stepLen = isStationary ? 0 : segLen / steps;
 
     // Radius in cells influenced by searcher's sweep width
-    const swathCellRadius = Math.max(0, Math.ceil(halfWidth / this.terrain.cellSizeMeters));
+    const cutoff = halfWidth + this.terrain.cellSizeMeters * 0.5;
+    const swathCellRadius = Math.max(0, Math.ceil(cutoff / this.terrain.cellSizeMeters));
+    const lateralSigma = Math.max(10, halfWidth);
 
-    for (let s = 0; s <= steps; s++) {
-      const t = steps === 0 ? 0 : s / steps;
+    for (let s = 0; s < steps; s++) {
+      const t = (s + 0.5) / steps;
       const px = from.eastMeters + dx * t;
       const py = from.northMeters + dy * t;
       const centerCell = pointToCellIndex(this.terrain, px, py);
       if (!centerCell.inBounds) continue;
+
+      const swathCells: Array<{ idx: number; weight: number }> = [];
+      let weightSum = 0;
 
       for (let dr = -swathCellRadius; dr <= swathCellRadius; dr++) {
         for (let dc = -swathCellRadius; dc <= swathCellRadius; dc++) {
@@ -325,27 +336,41 @@ export class LostPersonDigitalTwin {
           const idx = r * this.terrain.cols + c;
           const cCenter = cellIndexToLocalCenter(this.terrain, idx);
           const dist = Math.hypot(cCenter.eastMeters - px, cCenter.northMeters - py);
-          if (dist > halfWidth + this.terrain.cellSizeMeters * 0.5) continue;
+          if (dist > cutoff) continue;
 
           // Smooth lateral range falloff (strongest on track centerline, tapering at halfWidth)
-          const lateralWeight = Math.exp(-((dist / Math.max(10, halfWidth)) ** 2));
-          const incrementalZ =
-            segLen < 1
-              ? Math.PI * halfWidth * halfWidth * 0.35 * lateralWeight
-              : stepLen * effectiveSweepWidthMeters * lateralWeight;
-          const prev = cellCoverage.get(idx) ?? 0;
-          cellCoverage.set(idx, prev + incrementalZ / cellArea);
+          const lateralWeight = Math.exp(-((dist / lateralSigma) ** 2));
+          swathCells.push({ idx, weight: lateralWeight });
+          weightSum += lateralWeight;
         }
+      }
+
+      if (weightSum <= 0) {
+        swathCells.push({ idx: centerCell.index, weight: 1 });
+        weightSum = 1;
+      }
+
+      const stepSweptArea = isStationary
+        ? Math.PI * halfWidth * halfWidth * 0.35
+        : stepLen * effectiveSweepWidthMeters;
+
+      for (const cell of swathCells) {
+        const normalizedWeight = cell.weight / weightSum;
+        const incrementalCov = (stepSweptArea * normalizedWeight) / cellArea;
+        const prev = cellCoverage.get(cell.idx) ?? 0;
+        cellCoverage.set(cell.idx, prev + incrementalCov);
       }
     }
 
     if (cellCoverage.size === 0) {
-      return { deltaPos: 0, cellsSwept: 0 };
+      return { deltaPos: 0, cellsSwept: 0, sweptAreaMeters2: 0 };
     }
 
-    // Convert coverage -> Koopman POD per swept cell
+    // Convert coverage -> Koopman POD per swept cell and measure exact total swept area
     const cellPod = new Map<number, number>();
+    let sweptAreaMeters2 = 0;
     for (const [idx, cov] of cellCoverage.entries()) {
+      sweptAreaMeters2 += cov * cellArea;
       const pod = Math.min(maxPassPod, 1 - Math.exp(-cov));
       if (pod > 1e-6) cellPod.set(idx, pod);
     }
@@ -371,7 +396,52 @@ export class LostPersonDigitalTwin {
     this._cumulativePos = Math.min(1, this._cumulativePos + deltaPos);
 
     this.rebuildAndNormalizePoa();
-    return { deltaPos, cellsSwept: cellPod.size };
+    return { deltaPos, cellsSwept: cellPod.size, sweptAreaMeters2 };
+  }
+
+  /**
+   * Computes the counterfactual Total Variation Shift of a Bayesian likelihood update
+   * WITHOUT mutating particle weights, poaGrid, RNG state, or triggering resampling.
+   */
+  previewLikelihoodFieldShift(
+    likelihoodFn: (eastMeters: number, northMeters: number, headingRad: number) => number,
+    exitedLikelihood = 1.0
+  ): number {
+    const tempPoa = new Float64Array(this.poaGrid.length);
+    const safeExitedLr = Math.max(1e-9, exitedLikelihood);
+    let tempExited = 0;
+    let totalWeight = 0;
+
+    for (let i = 0; i < this.agentCount; i++) {
+      const w = this.weight[i] ?? 0;
+      if (w <= 0) continue;
+      if (this.exited[i] === 1) {
+        const nextW = w * safeExitedLr;
+        tempExited += nextW;
+        totalWeight += nextW;
+      } else {
+        const e = this.east[i] ?? 0;
+        const n = this.north[i] ?? 0;
+        const lr = likelihoodFn(e, n, this.headingRad[i] ?? 0);
+        const nextW = w * Math.max(1e-9, Number.isFinite(lr) ? lr : 1.0);
+        totalWeight += nextW;
+        const cell = pointToCellIndex(this.terrain, e, n);
+        if (cell.inBounds) {
+          tempPoa[cell.index] = (tempPoa[cell.index] ?? 0) + nextW;
+        } else {
+          tempExited += nextW;
+        }
+      }
+    }
+
+    if (totalWeight <= 0) return 0;
+
+    const invTotal = 1 / totalWeight;
+    let l1 = Math.abs(tempExited * invTotal - this._exitedProbability);
+    for (let k = 0; k < this.poaGrid.length; k++) {
+      l1 += Math.abs((tempPoa[k] ?? 0) * invTotal - (this.poaGrid[k] ?? 0));
+    }
+    return 0.5 * l1;
   }
 
   /**

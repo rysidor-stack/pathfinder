@@ -1,10 +1,14 @@
 import type {
+  AcousticCooperationGrid,
   AcousticEnvelope,
   ClueFirewallResult,
+  CounterfactualAnalysisResult,
   FieldClueAssessment,
+  GeminiRuntimeReceipt,
   GeoCoord,
   LocalPointMeters,
   LostPersonBehaviorProfile,
+  MissionLedgerEntry,
   SarBenchmarkReport,
   SearcherState,
   SwarmAssignment,
@@ -30,14 +34,29 @@ export interface TimelineEvent {
   severity: "info" | "success" | "warning" | "critical";
 }
 
+export interface AerialAnomalyPin {
+  id: string;
+  label: string;
+  /** Normalized image-space coordinates [0..1] — never uncalibrated GPS guesses */
+  imageX: number;
+  imageY: number;
+  /** Optional local terrain coordinate ONLY when georeferencing metadata is supplied */
+  location?: LocalPointMeters;
+  confidenceNoul: number;
+  decisionVerified: boolean;
+  visualEvidence: string;
+}
+
 export interface MissionState {
   id: string;
+  revision: number;
   presetId: string;
   name: string;
   region: string;
   subjectBrief: string;
   origin: GeoCoord;
   terrainSource: string;
+  terrainIsLiveDem: boolean;
   grid: {
     cols: number;
     rows: number;
@@ -59,7 +78,9 @@ export interface MissionState {
   };
   elapsedMinutes: number;
   cumulativePos: number;
-  containment95AreaKm2: number;
+  /** Active 95% containment area computed over 0.95 * sum(poaGrid), null when no active mass remains */
+  containment95AreaKm2: number | null;
+  exitedProbability: number;
   ghostParticles: Array<{ eastMeters: number; northMeters: number; weight: number }>;
   conservation: {
     poaGridSum: number;
@@ -73,36 +94,43 @@ export interface MissionState {
   searchers: SearcherState[];
   envelopes: AcousticEnvelope[];
   assignments: SwarmAssignment[];
+  cooperationGrid: AcousticCooperationGrid | null;
+  counterfactual: CounterfactualAnalysisResult | null;
   simulatedSwarmActive: boolean;
   useFamiliarVoiceCallout: boolean;
+  familiarVoiceConsentRecorded: boolean;
   relayDeployed: boolean;
   relaySummary: {
+    status: "recommended" | "no_positive_gain";
+    isRobustMultiScenario: boolean;
     baselineCoveragePct: number;
     optimizedCoveragePct: number;
     gainPct: number;
+    worstCaseGainPct: number;
     recommendedPoint: LocalPointMeters;
     recommendedElevMeters: number;
   } | null;
   clues: Array<{
+    eventId: string;
     assessment: FieldClueAssessment;
     firewall: ClueFirewallResult;
     geminiLive: boolean;
+    receipt?: GeminiRuntimeReceipt;
+    retracted?: boolean;
   }>;
+  ledger: MissionLedgerEntry[];
+  latestReceipts: GeminiRuntimeReceipt[];
   lastTdoa: TdoaSolution | null;
   lastSyncPulseUnixMs: number | null;
-  dronePins: Array<{
-    id: string;
-    label: string;
-    location: LocalPointMeters;
-    confidenceNoul: number;
-    visualEvidence: string;
-  }>;
+  dronePins: AerialAnomalyPin[];
   timeline: TimelineEvent[];
 }
 
 export interface ServerStatus {
   ok: boolean;
   geminiConfigured: boolean;
+  dailyGeminiCallsUsed?: number;
+  dailyGeminiCallsLimit?: number;
   models: Record<string, string>;
 }
 

@@ -133,6 +133,8 @@ export interface SearcherState {
   detectionSnrThresholdDb: number;
   /** Whether searcher currently has active RF/cell connection */
   isOnline: boolean;
+  /** True for explicitly labeled simulation / drill teams; false/undefined for real human phones */
+  isSimulated?: boolean;
   lastUpdateUnixMs: number;
 }
 
@@ -178,10 +180,13 @@ export interface SyncAudioDetection {
 }
 
 export interface TdoaSolution {
-  status: "locked" | "ambiguous_occluded" | "insufficient_sensors";
+  status: "locked" | "ambiguous_occluded" | "ambiguous_geometry" | "insufficient_sensors";
   estimatedPoint?: LocalPointMeters;
+  secondaryCandidate?: LocalPointMeters;
   uncertaintyRadiusMeters: number;
   rmsResidualMs: number;
+  gdopFactor?: number;
+  isSimulatedDrill?: boolean;
   contributingSensorIds: string[];
   rejectedOccludedSensorIds: string[];
   /** Pairwise hyperbola metadata for UI visualization */
@@ -211,13 +216,145 @@ export interface FieldClueAssessment {
   timestampUnixMs: number;
 }
 
+export type EvidenceDisposition = "quarantined" | "uncertain_preview" | "accepted" | "retracted";
+
 export interface ClueFirewallResult {
   clueId: string;
   /** Combined calibrated authenticity score in [0, 1] */
   compositeAuthenticityNoul: number;
   verdict: "verified_high" | "moderate_update" | "quarantined_decoy";
-  /** Bounded likelihood ratio applied to Bayesian POA surface */
+  /** Explicit operational accountability disposition */
+  disposition: EvidenceDisposition;
+  /** Bounded likelihood ratio applied to active Bayesian POA surface (1.0 when quarantined or preview-only) */
   appliedLikelihoodRatio: number;
-  /** Fraction of total POA mass shifted by this clue update (L1 distance / 2) */
+  /** Fraction of active POA mass actually shifted (0.000000 when quarantined or uncertain_preview) */
   totalVariationShift: number;
+  /** Counterfactual shift if an uncertain/quarantined clue WERE accepted (for commander inspection) */
+  previewTotalVariationShift: number;
+}
+
+export interface GeminiRuntimeReceipt {
+  requestId: string;
+  capability: "witness_intake" | "clue_firewall" | "aerial_sweep" | "ics_briefing" | "live_token";
+  modelRequested: string;
+  modelUsed: string;
+  geminiLive: boolean;
+  fallbackUsed: boolean;
+  fallbackReason?: string;
+  latencyMs: number;
+  completedAtIso: string;
+  approvalStatus: "auto_logged" | "pending_review" | "approved" | "retracted";
+}
+
+export interface WitnessObservation {
+  id: string;
+  quote: string;
+  targetEntity: string;
+  parameter: "heading" | "category" | "speed" | "contrast" | "downhill_bias" | "responsiveness";
+  proposedValue: string;
+  status: "explicit" | "ambiguous" | "contradicted";
+  rationale: string;
+}
+
+export interface WitnessBranchOption {
+  optionId: string;
+  label: string;
+  summary: string;
+  supportingQuote: string;
+  category?: SubjectCategory;
+  profileOverrides?: Partial<LostPersonBehaviorProfile>;
+  initialHeadingDeg?: number;
+  initialDispersionDeg?: number;
+}
+
+export interface ClarifyingQuestion {
+  questionId: string;
+  question: string;
+  rationale: string;
+  options: WitnessBranchOption[];
+}
+
+export interface CounterfactualBranchOutcome {
+  optionId: string;
+  label: string;
+  summary: string;
+  supportingQuote: string;
+  poaGrid: number[];
+  exitedProbability: number;
+  containment95AreaKm2: number;
+  topSectorCenter: LocalPointMeters;
+  assignments: SwarmAssignment[];
+}
+
+export interface RankedClarifyingQuestion {
+  questionId: string;
+  question: string;
+  rationale: string;
+  /** Worst-case decision regret R(S) before resolving this question (in probability-mass percentage points) */
+  minimaxRegretBeforePct: number;
+  /** Worst-case decision regret max_b R(S_{q=b}) after resolving this question */
+  worstCaseRegretAfterPct: number;
+  /** Value of Information V(q) = R(S) - max_b R(S_{q=b}) in percentage points */
+  regretReductionPct: number;
+  changesSectorDecision: boolean;
+  branches: CounterfactualBranchOutcome[];
+}
+
+export interface CounterfactualAnalysisResult {
+  generatedAtIso: string;
+  observations: WitnessObservation[];
+  baselineRegretPct: number;
+  questions: RankedClarifyingQuestion[];
+  topQuestionId: string | null;
+  computeDurationMs: number;
+}
+
+export interface AcousticCooperationGrid {
+  callerId: string;
+  listenerId: string;
+  callerCallsign: string;
+  listenerCallsign: string;
+  /** Binary/continuous [0,1] per cell: caller callout reaches subject */
+  callerCoverageMask: number[];
+  /** Binary/continuous [0,1] per cell: subject reply reaches listener */
+  listenerReplyMask: number[];
+  /** [0,1] per cell: either searcher alone achieves full two-way exchange */
+  soloTwoWayMask: number[];
+  /** [0,1] per cell: ONLY reachable via split caller->subject->listener cooperation */
+  additionalPairedMask: number[];
+  soloPoaMass: number;
+  pairedTotalPoaMass: number;
+  additionalPairedPoaMass: number;
+  computedAtUnixMs: number;
+}
+
+export type MissionLedgerEventKind =
+  | "mission_init"
+  | "intake_compiled"
+  | "intake_branch_resolved"
+  | "step"
+  | "search_segment"
+  | "clue_evaluated"
+  | "clue_accepted"
+  | "clue_retracted"
+  | "tdoa_drill"
+  | "tdoa_measured"
+  | "offline_packet_merged";
+
+export interface MissionLedgerEntry {
+  seq: number;
+  eventId: string;
+  revision: number;
+  unixMs: number;
+  kind: MissionLedgerEventKind;
+  title: string;
+  detail: string;
+  source: "hq_operator" | "field_phone" | "offline_packet" | "sim_drill" | "system";
+  disposition?: EvidenceDisposition;
+  receipt?: GeminiRuntimeReceipt;
+  beforePos: number;
+  afterPos: number;
+  totalVariationShift: number;
+  conservationDeviation: number;
+  retractedByEventId?: string;
 }

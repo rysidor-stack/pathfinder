@@ -7,12 +7,17 @@
 import {
   LOST_PERSON_PROFILES,
   LostPersonDigitalTwin,
+  cellIndexToLocalCenter,
   computeReceivedSoundLevelDb,
+  computeTotalVariationDistance,
   createSyntheticCanyonTerrain,
   decodeSatelliteMicroPacket,
   encodeSatelliteMicroPacket,
   evaluateAndApplyClueFirewall,
+  pointToCellIndex,
   predictAcousticTravelTimeMs,
+  runCounterfactualInterviewAnalysis,
+  selectMinimaxRobustCandidate,
   solveAcousticTdoa,
   type FieldClueAssessment,
   type SyncAudioDetection,
@@ -255,6 +260,281 @@ const mutants: MutantCheck[] = [
       return {
         caughtRed: threw,
         detail: `corrupted packet length=${pkt.length}B, rejected=${threw}`,
+      };
+    },
+  },
+  {
+    id: "M8-unnormalized-koopman-swath",
+    description: "Skipping lateral kernel normalization and midpoint sampling must violate L * W ± 8% Koopman effort conservation",
+    verifyMutantIsCaught: () => {
+      const L = 180;
+      const W = 250;
+      const expectedArea = L * W;
+      const from = { eastMeters: -90, northMeters: 0 };
+      const to = { eastMeters: 90, northMeters: 0 };
+
+      // Real implementation satisfies L * W ± 8%
+      const twin = new LostPersonDigitalTwin({
+        terrain: canyon,
+        profile: LOST_PERSON_PROFILES.hiker,
+        ipp: { eastMeters: 0, northMeters: 0 },
+        agentCount: 1000,
+        seed: 88,
+      });
+      const realRes = twin.applyKoopmanSearchSegment({
+        from,
+        to,
+        effectiveSweepWidthMeters: W,
+      });
+      const realErrRatio = Math.abs(realRes.sweptAreaMeters2 - expectedArea) / expectedArea;
+
+      // Mutant: legacy unnormalized swath (s = 0..steps endpoint double-count + unnormalized lateral Gaussian weights)
+      const cellArea = canyon.cellSizeMeters * canyon.cellSizeMeters;
+      const halfWidth = W * 0.5;
+      const sampleStep = Math.max(10, canyon.cellSizeMeters * 0.4);
+      const steps = Math.max(1, Math.ceil(L / sampleStep));
+      const stepLen = L / steps;
+      const cutoff = halfWidth + canyon.cellSizeMeters * 0.5;
+      const swathCellRadius = Math.max(0, Math.ceil(cutoff / canyon.cellSizeMeters));
+      const lateralSigma = Math.max(10, halfWidth);
+      const dx = to.eastMeters - from.eastMeters;
+      const dy = to.northMeters - from.northMeters;
+      let mutantSweptArea = 0;
+
+      for (let s = 0; s <= steps; s++) {
+        const t = s / steps;
+        const px = from.eastMeters + dx * t;
+        const py = from.northMeters + dy * t;
+        const centerCell = pointToCellIndex(canyon, px, py);
+        if (!centerCell.inBounds) continue;
+        for (let dr = -swathCellRadius; dr <= swathCellRadius; dr++) {
+          for (let dc = -swathCellRadius; dc <= swathCellRadius; dc++) {
+            const r = centerCell.row + dr;
+            const c = centerCell.col + dc;
+            if (r < 0 || r >= canyon.rows || c < 0 || c >= canyon.cols) continue;
+            const idx = r * canyon.cols + c;
+            const cCenter = cellIndexToLocalCenter(canyon, idx);
+            const dist = Math.hypot(cCenter.eastMeters - px, cCenter.northMeters - py);
+            if (dist > cutoff) continue;
+            const lateralWeight = Math.exp(-((dist / lateralSigma) ** 2));
+            // Buggy: omits division by weightSum and double-counts endpoints (s = 0..steps)
+            const unnormalizedCov = ((stepLen * W) / cellArea) * lateralWeight;
+            mutantSweptArea += unnormalizedCov * cellArea;
+          }
+        }
+      }
+
+      const mutantErrRatio = Math.abs(mutantSweptArea - expectedArea) / expectedArea;
+      return {
+        caughtRed: realErrRatio <= 0.08 && mutantErrRatio > 0.08,
+        detail: `realArea=${Math.round(realRes.sweptAreaMeters2)}m² (err ${(realErrRatio * 100).toFixed(2)}%) vs unnormalized mutantArea=${Math.round(mutantSweptArea)}m² (err ${(mutantErrRatio * 100).toFixed(1)}%, contract <= 8%)`,
+      };
+    },
+  },
+  {
+    id: "M9-leaky-quarantine-drift",
+    description: "Applying even a small leaky likelihood boost on 20 repeated 0.349 near-threshold decoys must violate 0.000000 zero-drift contract",
+    verifyMutantIsCaught: () => {
+      const opts = {
+        terrain: canyon,
+        profile: LOST_PERSON_PROFILES.hiker,
+        ipp: { eastMeters: 0, northMeters: 200 },
+        agentCount: 3000,
+        seed: 91,
+      };
+      const baselineTwin = new LostPersonDigitalTwin(opts);
+      baselineTwin.stepMinutes(30, WEATHER);
+      const realTwin = new LostPersonDigitalTwin(opts);
+      realTwin.stepMinutes(30, WEATHER);
+      const mutantTwin = new LostPersonDigitalTwin(opts);
+      mutantTwin.stepMinutes(30, WEATHER);
+
+      for (let i = 0; i < 20; i++) {
+        const loc = { eastMeters: 420 + (i % 4) * 25, northMeters: -320 };
+        const decoy: FieldClueAssessment = {
+          clueId: `m9-decoy-${i}`,
+          location: loc,
+          description: "Near-threshold unrelated wrapper",
+          matchesSubjectNoul: 0.349,
+          freshnessValidNoul: 0.349,
+          notDecoyNoul: 0.349,
+          influenceRadiusMeters: 240,
+          timestampUnixMs: 1_800_000_000_000 + i * 1000,
+        };
+        evaluateAndApplyClueFirewall(realTwin, decoy);
+
+        // Mutant: leaky quarantine applies small LR = 1.08 instead of exact 1.0 no-op
+        mutantTwin.applyLikelihoodField((east, north) => {
+          const dist = Math.hypot(east - loc.eastMeters, north - loc.northMeters);
+          return 1 + 0.08 * Math.exp(-((dist / 240) ** 2));
+        }, 1.0);
+      }
+
+      const realDrift = computeTotalVariationDistance(baselineTwin, realTwin);
+      const mutantDrift = computeTotalVariationDistance(baselineTwin, mutantTwin);
+      return {
+        caughtRed: realDrift === 0 && mutantDrift > 0.005,
+        detail: `real 20x-decoy drift=${realDrift.toFixed(6)} vs leaky mutant drift=${mutantDrift.toFixed(4)} (contract requires exact 0.000000)`,
+      };
+    },
+  },
+  {
+    id: "M10-ignore-exited-mass-containment",
+    description: "Comparing 95% containment against raw 0.95 instead of 0.95 * sum(poaGrid) must over-select cells whenever exited mass > 5%",
+    verifyMutantIsCaught: () => {
+      const fixtureCells = [0.6, 0.17, 0.03]; // sum(poaGrid) = 0.80, exitedProbability = 0.20
+
+      const selectCellsActive = (cells: number[]): number => {
+        const sorted = cells.filter((p) => p > 0).sort((a, b) => b - a);
+        const target = 0.95 * sorted.reduce((a, b) => a + b, 0);
+        let acc = 0;
+        let count = 0;
+        for (const p of sorted) {
+          acc += p;
+          count++;
+          if (acc >= target) break;
+        }
+        return count;
+      };
+
+      const selectCellsMutantIgnoreExited = (cells: number[]): number => {
+        const sorted = cells.filter((p) => p > 0).sort((a, b) => b - a);
+        let acc = 0;
+        let count = 0;
+        for (const p of sorted) {
+          acc += p;
+          count++;
+          if (acc >= 0.95) break; // Buggy: ignores exited mass!
+        }
+        return count;
+      };
+
+      const realFixtureCells = selectCellsActive(fixtureCells);
+      const mutantFixtureCells = selectCellsMutantIgnoreExited(fixtureCells);
+
+      // Also verify against a live exited counterfactual twin from @pathfinder/core
+      const smallTerrain = createSyntheticCanyonTerrain({ cols: 24, rows: 24, cellSizeMeters: 50 });
+      const analysis = runCounterfactualInterviewAnalysis({
+        terrain: smallTerrain,
+        weather: WEATHER,
+        baseProfile: LOST_PERSON_PROFILES.hiker,
+        ipp: { eastMeters: 0, northMeters: -320 },
+        elapsedMinutes: 10,
+        searchers: [],
+        observations: [],
+        questions: [
+          {
+            questionId: "m10-q",
+            question: "containment",
+            rationale: "mutant check",
+            options: [{ optionId: "b1", label: "b1", summary: "b1", supportingQuote: "" }],
+          },
+        ],
+        seed: 10,
+        branchAgentCount: 1500,
+      });
+      const branch = analysis.questions[0]!.branches[0]!;
+      const cellAreaKm2 = (smallTerrain.cellSizeMeters * smallTerrain.cellSizeMeters) / 1_000_000;
+      const mutantLiveArea =
+        Math.round(selectCellsMutantIgnoreExited(branch.poaGrid) * cellAreaKm2 * 100) / 100;
+
+      return {
+        caughtRed:
+          realFixtureCells === 2 &&
+          mutantFixtureCells !== 2 &&
+          branch.exitedProbability > 0.2 &&
+          mutantLiveArea > branch.containment95AreaKm2,
+        detail: `fixture real=${realFixtureCells} cells vs mutant=${mutantFixtureCells} cells; live exited=${(branch.exitedProbability * 100).toFixed(1)}% realArea=${branch.containment95AreaKm2}km² vs mutantArea=${mutantLiveArea}km²`,
+      };
+    },
+  },
+  {
+    id: "M11-2d-flat-tdoa-ignores-elevation",
+    description: "Ignoring 3D elevation dz in TDOA solver must degrade steep-canyon localization beyond contract error bound",
+    verifyMutantIsCaught: () => {
+      const steepCanyon = createSyntheticCanyonTerrain({ ridgeHeightMeters: 360 });
+      const flatMutantTerrain = {
+        ...steepCanyon,
+        elevMeters: new Float32Array(steepCanyon.elevMeters.length).fill(420),
+      };
+      const calm: WeatherConditions = { ...WEATHER, windSpeedMps: 0 };
+      const trueSource = { eastMeters: 350, northMeters: 0 };
+      const sensors = [
+        { id: "s1", pos: { eastMeters: 0, northMeters: -250 } },
+        { id: "s2", pos: { eastMeters: 0, northMeters: 250 } },
+        { id: "s3", pos: { eastMeters: 620, northMeters: 50 } },
+        { id: "s4", pos: { eastMeters: 580, northMeters: -220 } },
+      ];
+      const t0 = 1_800_000_000_000;
+      const detections3D: SyncAudioDetection[] = sensors.map((s) => ({
+        searcherId: s.id,
+        position: s.pos,
+        arrivalUnixMs: t0 + predictAcousticTravelTimeMs(trueSource, s.pos, calm, steepCanyon),
+        snrDb: 15,
+        confidenceNoul: 0.95,
+      }));
+
+      const realSol3D = solveAcousticTdoa({
+        terrain: steepCanyon,
+        detections: detections3D,
+        weather: calm,
+      });
+      const mutantSol2D = solveAcousticTdoa({
+        terrain: flatMutantTerrain,
+        detections: detections3D,
+        weather: calm,
+      });
+
+      const err3D = realSol3D.estimatedPoint
+        ? Math.hypot(
+            realSol3D.estimatedPoint.eastMeters - trueSource.eastMeters,
+            realSol3D.estimatedPoint.northMeters - trueSource.northMeters
+          )
+        : Infinity;
+      const err2D = mutantSol2D.estimatedPoint
+        ? Math.hypot(
+            mutantSol2D.estimatedPoint.eastMeters - trueSource.eastMeters,
+            mutantSol2D.estimatedPoint.northMeters - trueSource.northMeters
+          )
+        : Infinity;
+
+      return {
+        caughtRed: err3D < 8 && err2D > 15,
+        detail: `real 3D TDOA err=${err3D.toFixed(1)}m vs 2D-flat mutant err=${err2D.toFixed(1)}m (contract requires < 8m)`,
+      };
+    },
+  },
+  {
+    id: "M12-single-scenario-relay-ignores-minimax",
+    description: "Picking ridge relay by single-scenario gain instead of minimax worst-case gain must fail multi-scenario robustness contract",
+    verifyMutantIsCaught: () => {
+      const candidateGains = [
+        [40, 0], // Ridge A: great on Scenario 0, 0% blind on Scenario 1
+        [0, 38], // Ridge B: 0% blind on Scenario 0, great on Scenario 1
+        [22, 21], // Ridge C: minimax-optimal (+21% worst-case across both scenarios)
+      ];
+
+      const realSelection = selectMinimaxRobustCandidate(candidateGains);
+
+      // Mutant: optimizes Scenario 0 only, ignoring worst-case across scenarios
+      let mutantBestIdx = -1;
+      let mutantBestScenario0 = -Infinity;
+      for (let i = 0; i < candidateGains.length; i++) {
+        const g0 = candidateGains[i]![0]!;
+        if (g0 > mutantBestScenario0) {
+          mutantBestScenario0 = g0;
+          mutantBestIdx = i;
+        }
+      }
+      const mutantWorstCase = Math.min(...candidateGains[mutantBestIdx]!);
+
+      return {
+        caughtRed:
+          realSelection.bestIndex === 2 &&
+          realSelection.worstCaseGain === 21 &&
+          mutantBestIdx !== 2 &&
+          mutantWorstCase <= 0,
+        detail: `real minimax index=${realSelection.bestIndex} (worstCase=+${realSelection.worstCaseGain}%) vs single-scenario mutant index=${mutantBestIdx} (worstCase=+${mutantWorstCase}%)`,
       };
     },
   },

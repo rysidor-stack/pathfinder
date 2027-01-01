@@ -2,18 +2,45 @@ import React, { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import type { MissionState } from "../types.js";
 
-interface Terrain3DCanvasProps {
+export interface CounterfactualDiffOverlay {
+  branchAPoa: number[];
+  branchBPoa: number[];
+  labelA: string;
+  labelB: string;
+}
+
+export interface Terrain3DCanvasProps {
   mission: MissionState;
   showRfShadows: boolean;
   showAcoustics: boolean;
   viewMode: "orbit" | "topdown";
+  showCooperation?: boolean;
+  counterfactualDiff?: CounterfactualDiffOverlay | null;
 }
+
+type PinVariant =
+  | "ipp"
+  | "caller"
+  | "listener"
+  | "sweeper"
+  | "relay"
+  | "relayProposed"
+  | "tdoa"
+  | "branchA"
+  | "branchB";
 
 interface PinLabelSpec {
   id: string;
   text: string;
-  variant: "ipp" | "caller" | "listener" | "sweeper" | "relay" | "tdoa";
+  variant: PinVariant;
+  isLive?: boolean;
   worldPos: THREE.Vector3;
+}
+
+function trimBranchLabel(label: string): string {
+  const clean = label.trim();
+  if (clean.length <= 20) return clean;
+  return `${clean.slice(0, 19).trimEnd()}…`;
 }
 
 function clamp01(v: number): number {
@@ -26,15 +53,18 @@ function smoothstep(edge0: number, edge1: number, x: number): number {
 }
 
 /**
- * Generates a crisp 1024x1024 USGS-grade anti-aliased topographic relief texture:
+ * Generates a crisp 768x768 USGS-grade anti-aliased topographic relief texture:
  * - Gradient-normalized continuous iso-contour lines (zero stair-step dots!)
  * - Luminous alpine relief shading + cyan drainage creek ribbons
  * - Smooth cool slate-indigo RF shadow tint + emerald coverage boundary (zero collision with red POA!)
- * - Glowing volumetric POA probability density heat overlay
+ * - Glowing volumetric POA probability density OR Counterfactual split-branch diff (Branch A vermilion vs Branch B electric cyan)
+ * - Optional Paired-Only Acoustic Cooperation Layer (#10b981 / #2dd4bf paired unlock + subtle cool sky solo outline)
  */
 function buildTopoTextureCanvas(
   mission: MissionState,
-  showRfShadows: boolean
+  showRfShadows: boolean,
+  showCooperation: boolean,
+  counterfactualDiff: CounterfactualDiffOverlay | null
 ): HTMLCanvasElement {
   const { cols, rows, elevMeters, poaGrid, rfSignalGrid, creekNoiseFactor } = mission.grid;
   const texW = 768;
@@ -57,6 +87,29 @@ function buildTopoTextureCanvas(
     if (p > maxPoa) maxPoa = p;
   }
   const elevRange = Math.max(1, maxE - minE);
+
+  const hasDiff =
+    counterfactualDiff !== null &&
+    counterfactualDiff.branchAPoa.length > 0 &&
+    counterfactualDiff.branchBPoa.length > 0;
+  let maxA = 0;
+  let maxB = 0;
+  if (hasDiff) {
+    for (let i = 0; i < counterfactualDiff.branchAPoa.length; i++) {
+      const v = counterfactualDiff.branchAPoa[i] ?? 0;
+      if (v > maxA) maxA = v;
+    }
+    for (let i = 0; i < counterfactualDiff.branchBPoa.length; i++) {
+      const v = counterfactualDiff.branchBPoa[i] ?? 0;
+      if (v > maxB) maxB = v;
+    }
+  }
+
+  const coop = showCooperation ? mission.cooperationGrid : null;
+  const hasCoopMasks =
+    coop !== null &&
+    coop.additionalPairedMask.length > 0 &&
+    coop.soloTwoWayMask.length > 0;
 
   const sampleBilinear = (arr: number[], fx: number, fy: number): number => {
     const c0 = Math.max(0, Math.min(cols - 1, Math.floor(fx)));
@@ -147,17 +200,99 @@ function buildTopoTextureCanvas(
         }
       }
 
-      // Luminous Volumetric POA Probability Density Overlay (Warm Amber -> Rescue Beacon Vermilion)
-      const poa = sampleBilinear(poaGrid, gx, gy);
-      const relPoa = Math.pow(clamp01(poa / maxPoa), 0.42);
-      if (relPoa > 0.06) {
-        const alpha = smoothstep(0.06, 0.95, relPoa) * 0.88;
-        const hr = 255;
-        const hg = Math.round(196 - relPoa * 116);
-        const hb = Math.round(44 - relPoa * 16);
-        r = r * (1 - alpha) + hr * alpha;
-        g = g * (1 - alpha) + hg * alpha;
-        b = b * (1 - alpha) + hb * alpha;
+      if (hasDiff) {
+        // Counterfactual Split-Branch Diff Overlay: diff = normA - normB
+        // Warm vermilion (#ff5722) where Branch A dominates; electric cyan (#06b6d4) where Branch B dominates
+        const valA = sampleBilinear(counterfactualDiff.branchAPoa, gx, gy);
+        const valB = sampleBilinear(counterfactualDiff.branchBPoa, gx, gy);
+        const normA = maxA > 1e-9 ? clamp01(valA / maxA) : 0;
+        const normB = maxB > 1e-9 ? clamp01(valB / maxB) : 0;
+        const diff = normA - normB;
+        const relDiff = Math.pow(Math.abs(diff), 0.45);
+        if (relDiff > 0.06) {
+          const alpha = smoothstep(0.06, 0.92, relDiff) * 0.88;
+          if (diff > 0) {
+            const hr = 255;
+            const hg = Math.round(156 - relDiff * 69);
+            const hb = Math.round(62 - relDiff * 28);
+            r = r * (1 - alpha) + hr * alpha;
+            g = g * (1 - alpha) + hg * alpha;
+            b = b * (1 - alpha) + hb * alpha;
+          } else {
+            const hr = Math.round(48 - relDiff * 42);
+            const hg = Math.round(218 - relDiff * 36);
+            const hb = Math.round(238 - relDiff * 26);
+            r = r * (1 - alpha) + hr * alpha;
+            g = g * (1 - alpha) + hg * alpha;
+            b = b * (1 - alpha) + hb * alpha;
+          }
+        } else {
+          const shared = Math.min(normA, normB);
+          if (shared > 0.15) {
+            const sa = smoothstep(0.15, 0.9, shared) * 0.24;
+            r = r * (1 - sa) + 235 * sa;
+            g = g * (1 - sa) + 225 * sa;
+            b = b * (1 - sa) + 205 * sa;
+          }
+        }
+      } else {
+        // Luminous Volumetric POA Probability Density Overlay (Warm Amber -> Rescue Beacon Vermilion)
+        const poa = sampleBilinear(poaGrid, gx, gy);
+        const relPoa = Math.pow(clamp01(poa / maxPoa), 0.42);
+        if (relPoa > 0.06) {
+          const alpha = smoothstep(0.06, 0.95, relPoa) * 0.88;
+          const hr = 255;
+          const hg = Math.round(196 - relPoa * 116);
+          const hb = Math.round(44 - relPoa * 16);
+          r = r * (1 - alpha) + hr * alpha;
+          g = g * (1 - alpha) + hg * alpha;
+          b = b * (1 - alpha) + hb * alpha;
+        }
+      }
+
+      // Paired-Only Acoustic Cooperation Layer: vibrant emerald-teal (#10b981 / #2dd4bf) on additionalPairedMask > 0.5
+      // plus subtle cool sky outline over soloTwoWayMask > 0.5
+      if (hasCoopMasks) {
+        const soloVal = sampleBilinear(coop.soloTwoWayMask, gx, gy);
+        const pairedVal = sampleBilinear(coop.additionalPairedMask, gx, gy);
+
+        if (soloVal > 0.32 && pairedVal <= 0.5) {
+          if (soloVal > 0.5) {
+            const soloTint = smoothstep(0.5, 0.85, soloVal) * 0.14;
+            r = r * (1 - soloTint) + 56 * soloTint;
+            g = g * (1 - soloTint) + 189 * soloTint;
+            b = b * (1 - soloTint) + 248 * soloTint;
+          }
+          const soloEdge = 1 - smoothstep(0.03, 0.17, Math.abs(soloVal - 0.5));
+          if (soloEdge > 0.01) {
+            const edgeAlpha = soloEdge * 0.58;
+            r = r * (1 - edgeAlpha) + 125 * edgeAlpha;
+            g = g * (1 - edgeAlpha) + 211 * edgeAlpha;
+            b = b * (1 - edgeAlpha) + 252 * edgeAlpha;
+          }
+        }
+
+        if (pairedVal > 0.32) {
+          if (pairedVal > 0.5) {
+            const fillT = smoothstep(0.5, 0.8, pairedVal);
+            const edgeBoost = 1 - smoothstep(0.5, 0.92, pairedVal);
+            // #10b981 (16, 185, 129) interior -> #2dd4bf (45, 212, 191) luminous edge
+            const er = 16 + edgeBoost * 29;
+            const eg = 185 + edgeBoost * 27;
+            const eb = 129 + edgeBoost * 62;
+            const fillAlpha = 0.56 + fillT * 0.16;
+            r = r * (1 - fillAlpha) + er * fillAlpha;
+            g = g * (1 - fillAlpha) + eg * fillAlpha;
+            b = b * (1 - fillAlpha) + eb * fillAlpha;
+          }
+          const pairedEdge = 1 - smoothstep(0.03, 0.18, Math.abs(pairedVal - 0.5));
+          if (pairedEdge > 0.01) {
+            const rimAlpha = pairedEdge * 0.92;
+            r = r * (1 - rimAlpha) + 45 * rimAlpha;
+            g = g * (1 - rimAlpha) + 212 * rimAlpha;
+            b = b * (1 - rimAlpha) + 191 * rimAlpha;
+          }
+        }
       }
 
       const idx = (py * texW + px) * 4;
@@ -190,12 +325,16 @@ export const Terrain3DCanvas: React.FC<Terrain3DCanvasProps> = ({
   showRfShadows,
   showAcoustics,
   viewMode,
+  showCooperation = false,
+  counterfactualDiff = null,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const labelElsRef = useRef<Map<string, HTMLDivElement>>(new Map());
   const leaderElsRef = useRef<Map<string, SVGLineElement>>(new Map());
   const pinSpecsRef = useRef<PinLabelSpec[]>([]);
-  const [pinLabels, setPinLabels] = useState<Array<{ id: string; text: string; variant: PinLabelSpec["variant"] }>>([]);
+  const [pinLabels, setPinLabels] = useState<
+    Array<{ id: string; text: string; variant: PinVariant; isLive?: boolean }>
+  >([]);
   const [webglFallback, setWebglFallback] = useState(false);
 
   const camRef = useRef({
@@ -216,6 +355,7 @@ export const Terrain3DCanvas: React.FC<Terrain3DCanvasProps> = ({
     terrainMesh?: THREE.Mesh;
     overlayGroup: THREE.Group;
     sonarRings: Array<{ mesh: THREE.Mesh; baseScale: number; phaseOffset: number }>;
+    bridgePulses: Array<{ mesh: THREE.Mesh; curve: THREE.QuadraticBezierCurve3; phaseOffset: number }>;
     rafId: number;
   } | null>(null);
 
@@ -282,6 +422,7 @@ export const Terrain3DCanvas: React.FC<Terrain3DCanvasProps> = ({
       terrainMesh: undefined as THREE.Mesh | undefined,
       overlayGroup,
       sonarRings: [] as Array<{ mesh: THREE.Mesh; baseScale: number; phaseOffset: number }>,
+      bridgePulses: [] as Array<{ mesh: THREE.Mesh; curve: THREE.QuadraticBezierCurve3; phaseOffset: number }>,
       rafId: 0,
     };
     sceneRef.current = state;
@@ -353,6 +494,15 @@ export const Terrain3DCanvas: React.FC<Terrain3DCanvasProps> = ({
         mat.opacity = 0.85 * (1 - phase);
       }
 
+      for (const pulse of state.bridgePulses) {
+        const phase = (t * 0.42 + pulse.phaseOffset) % 1;
+        pulse.curve.getPoint(phase, pulse.mesh.position);
+        const fade = Math.sin(phase * Math.PI);
+        const mat = pulse.mesh.material as THREE.MeshBasicMaterial;
+        mat.opacity = 0.25 + 0.72 * fade;
+        pulse.mesh.scale.setScalar(0.75 + 0.55 * fade);
+      }
+
       renderer.render(scene, camera);
 
       // Project 3D HUD pin callouts + run 2D AABB de-collision & viewport edge clamping + leader lines
@@ -361,14 +511,20 @@ export const Terrain3DCanvas: React.FC<Terrain3DCanvasProps> = ({
       const topBound = isDesktop ? 116 : 172;
       const bottomBound = isDesktop ? viewH - 92 : Math.max(250, viewH * 0.53);
 
-      const priorityOf = (v: PinLabelSpec["variant"]): number => {
-        if (v === "tdoa") return 100;
-        if (v === "relay") return 90;
-        if (v === "ipp") return 80;
-        if (v === "caller") return 72;
-        if (v === "listener") return 68;
+      const priorityOf = (spec: PinLabelSpec): number => {
+        if (spec.variant === "tdoa") return 100;
+        if (spec.variant === "branchA" || spec.variant === "branchB") return 95;
+        if (spec.variant === "relay" || spec.variant === "relayProposed") return 90;
+        if (spec.variant === "ipp") return 80;
+        if (spec.isLive) return 76;
+        if (spec.variant === "caller") return 72;
+        if (spec.variant === "listener") return 68;
         return 50;
       };
+
+      const hasBranchPins = pinSpecsRef.current.some(
+        (p) => p.variant === "branchA" || p.variant === "branchB"
+      );
 
       const placed: Array<{
         id: string;
@@ -388,8 +544,14 @@ export const Terrain3DCanvas: React.FC<Terrain3DCanvasProps> = ({
         const leaderEl = leaderElsRef.current.get(spec.id);
         if (!domEl) continue;
 
-        // Keep 390px mobile viewport ultra-clean: suppress extra flank sweeper tags when cramped
-        if (!isDesktop && spec.variant === "sweeper" && spec.id !== "s-bravo-1" && spec.id !== "s-bravo-2") {
+        // Keep 390px mobile viewport ultra-clean: suppress extra simulated flank sweeper tags when cramped,
+        // while ALWAYS preserving real LIVE human phones, branch diff tags, and primary caller/listener pins
+        const suppressSimSweeperOnMobile =
+          !isDesktop &&
+          spec.variant === "sweeper" &&
+          !spec.isLive &&
+          (hasBranchPins || (spec.id !== "s-bravo-1" && spec.id !== "s-bravo-2"));
+        if (suppressSimSweeperOnMobile) {
           domEl.style.transform = "translate3d(-9999px, -9999px, 0)";
           if (leaderEl) leaderEl.setAttribute("opacity", "0");
           continue;
@@ -417,14 +579,20 @@ export const Terrain3DCanvas: React.FC<Terrain3DCanvasProps> = ({
         let initDx = 0;
         let initDy = -16;
         if (spec.variant === "caller") {
-          initDx = -54;
-          initDy = -22;
+          initDx = -60;
+          initDy = -24;
         } else if (spec.variant === "listener") {
-          initDx = 56;
-          initDy = -20;
+          initDx = 62;
+          initDy = -22;
         } else if (spec.variant === "ipp") {
           initDx = 0;
-          initDy = 18;
+          initDy = 24;
+        } else if (spec.variant === "branchA") {
+          initDx = -38;
+          initDy = -26;
+        } else if (spec.variant === "branchB") {
+          initDx = 38;
+          initDy = -22;
         }
 
         const x = Math.max(leftBound + w / 2, Math.min(rightBound - w / 2, ax + initDx));
@@ -440,15 +608,16 @@ export const Terrain3DCanvas: React.FC<Terrain3DCanvasProps> = ({
           y,
           w,
           h,
-          priority: priorityOf(spec.variant),
+          priority: priorityOf(spec),
         });
       }
 
       placed.sort((a, b) => b.priority - a.priority);
 
-      const padX = 8;
-      const padY = 6;
-      for (let iter = 0; iter < 12; iter++) {
+      const padX = 11;
+      const padY = 10;
+      const availW = Math.max(1, rightBound - leftBound);
+      for (let iter = 0; iter < 24; iter++) {
         let moved = false;
         for (let i = 0; i < placed.length; i++) {
           const a = placed[i]!;
@@ -462,17 +631,24 @@ export const Terrain3DCanvas: React.FC<Terrain3DCanvasProps> = ({
             const oy = minH - Math.abs(dy);
             if (ox > 0 && oy > 0) {
               moved = true;
-              // Lower-priority label yields more (75% vs 25%)
+              // Lower-priority label yields more (78% vs 22%)
               const wA = a.priority > b.priority ? 0.22 : 0.5;
               const wB = 1 - wA;
-              if (oy <= ox * 0.85) {
+              const preferVertical = oy <= ox * 0.85 || a.w + b.w + padX > availW * 0.82;
+              if (preferVertical) {
                 const signY = dy >= 0 ? 1 : -1;
                 a.y -= signY * oy * wA;
                 b.y += signY * oy * wB;
               } else {
                 const signX = dx >= 0 ? 1 : -1;
-                a.x -= signX * ox * wA;
-                b.x += signX * ox * wB;
+                const prevSepX = Math.abs(b.x - a.x);
+                a.x = Math.max(leftBound + a.w / 2, Math.min(rightBound - a.w / 2, a.x - signX * ox * wA));
+                b.x = Math.max(leftBound + b.w / 2, Math.min(rightBound - b.w / 2, b.x + signX * ox * wB));
+                if (Math.abs(b.x - a.x) - prevSepX < ox * 0.5) {
+                  const signY = dy >= 0 ? 1 : -1;
+                  a.y -= signY * oy * wA;
+                  b.y += signY * oy * wB;
+                }
               }
               a.x = Math.max(leftBound + a.w / 2, Math.min(rightBound - a.w / 2, a.x));
               a.y = Math.max(topBound + a.h / 2, Math.min(bottomBound - a.h / 2, a.y));
@@ -509,7 +685,11 @@ export const Terrain3DCanvas: React.FC<Terrain3DCanvasProps> = ({
       window.removeEventListener("pointerup", onPointerUp);
       dom.removeEventListener("wheel", onWheel);
       window.removeEventListener("resize", onResize);
-      if (state.terrainMesh) disposeObject3D(state.terrainMesh);
+      if (state.terrainMesh) {
+        const oldMat = state.terrainMesh.material as THREE.MeshStandardMaterial;
+        oldMat.map?.dispose();
+        disposeObject3D(state.terrainMesh);
+      }
       disposeObject3D(state.overlayGroup);
       renderer.dispose();
       sceneRef.current = null;
@@ -568,7 +748,7 @@ export const Terrain3DCanvas: React.FC<Terrain3DCanvasProps> = ({
     }
     geom.computeVertexNormals();
 
-    const topoCanvas = buildTopoTextureCanvas(mission, showRfShadows);
+    const topoCanvas = buildTopoTextureCanvas(mission, showRfShadows, showCooperation, counterfactualDiff);
     const texture = new THREE.CanvasTexture(topoCanvas);
     texture.colorSpace = THREE.SRGBColorSpace;
     texture.anisotropy = 4;
@@ -590,7 +770,13 @@ export const Terrain3DCanvas: React.FC<Terrain3DCanvasProps> = ({
       disposeObject3D(child);
     }
     ctx.sonarRings = [];
+    ctx.bridgePulses = [];
     const nextPinSpecs: PinLabelSpec[] = [];
+
+    const hasCounterfactualDiff =
+      counterfactualDiff !== null &&
+      counterfactualDiff.branchAPoa.length > 0 &&
+      counterfactualDiff.branchBPoa.length > 0;
 
     // 1. LIVE GPU GHOST-AGENT PARTICLE CLOUD (THREE.Points — makes the 10,000-agent Digital Twin unmistakable!)
     if (mission.ghostParticles && mission.ghostParticles.length > 0) {
@@ -622,10 +808,89 @@ export const Terrain3DCanvas: React.FC<Terrain3DCanvasProps> = ({
         size: 0.34,
         vertexColors: true,
         transparent: true,
-        opacity: 0.85,
+        opacity: hasCounterfactualDiff ? 0.24 : 0.85,
         depthWrite: false,
       });
       ctx.overlayGroup.add(new THREE.Points(ptsGeom, ptsMat));
+    }
+
+    // 1b. Counterfactual Split-Branch Peak Anchors (Branch A vermilion vs Branch B electric cyan)
+    if (hasCounterfactualDiff && counterfactualDiff) {
+      let maxA = 0;
+      let maxB = 0;
+      for (let i = 0; i < counterfactualDiff.branchAPoa.length; i++) {
+        const v = counterfactualDiff.branchAPoa[i] ?? 0;
+        if (v > maxA) maxA = v;
+      }
+      for (let i = 0; i < counterfactualDiff.branchBPoa.length; i++) {
+        const v = counterfactualDiff.branchBPoa[i] ?? 0;
+        if (v > maxB) maxB = v;
+      }
+
+      let bestPosDiff = 0;
+      let bestPosIdx = -1;
+      let bestNegDiff = 0;
+      let bestNegIdx = -1;
+      const totalCells = cols * rows;
+      for (let idx = 0; idx < totalCells; idx++) {
+        const nA = maxA > 1e-9 ? clamp01((counterfactualDiff.branchAPoa[idx] ?? 0) / maxA) : 0;
+        const nB = maxB > 1e-9 ? clamp01((counterfactualDiff.branchBPoa[idx] ?? 0) / maxB) : 0;
+        const d = nA - nB;
+        if (d > bestPosDiff) {
+          bestPosDiff = d;
+          bestPosIdx = idx;
+        }
+        if (-d > bestNegDiff) {
+          bestNegDiff = -d;
+          bestNegIdx = idx;
+        }
+      }
+
+      if (bestPosIdx >= 0 && bestPosDiff > 0.08) {
+        const rIdx = Math.floor(bestPosIdx / cols);
+        const cIdx = bestPosIdx % cols;
+        const posA = localToWorld(
+          minEastMeters + (cIdx + 0.5) * cellSizeMeters,
+          minNorthMeters + (rIdx + 0.5) * cellSizeMeters,
+          0.42
+        );
+        const ringA = new THREE.Mesh(
+          new THREE.RingGeometry(0.62, 0.95, 32),
+          new THREE.MeshBasicMaterial({ color: 0xff5722, side: THREE.DoubleSide, transparent: true, opacity: 0.9 })
+        );
+        ringA.rotation.x = -Math.PI / 2;
+        ringA.position.copy(posA);
+        ctx.overlayGroup.add(ringA);
+        nextPinSpecs.push({
+          id: "cf-branch-a",
+          text: `A · ${trimBranchLabel(counterfactualDiff.labelA)}`,
+          variant: "branchA",
+          worldPos: posA.clone().add(new THREE.Vector3(0, 0.95, 0)),
+        });
+      }
+
+      if (bestNegIdx >= 0 && bestNegDiff > 0.08) {
+        const rIdx = Math.floor(bestNegIdx / cols);
+        const cIdx = bestNegIdx % cols;
+        const posB = localToWorld(
+          minEastMeters + (cIdx + 0.5) * cellSizeMeters,
+          minNorthMeters + (rIdx + 0.5) * cellSizeMeters,
+          0.42
+        );
+        const ringB = new THREE.Mesh(
+          new THREE.RingGeometry(0.62, 0.95, 32),
+          new THREE.MeshBasicMaterial({ color: 0x06b6d4, side: THREE.DoubleSide, transparent: true, opacity: 0.9 })
+        );
+        ringB.rotation.x = -Math.PI / 2;
+        ringB.position.copy(posB);
+        ctx.overlayGroup.add(ringB);
+        nextPinSpecs.push({
+          id: "cf-branch-b",
+          text: `B · ${trimBranchLabel(counterfactualDiff.labelB)}`,
+          variant: "branchB",
+          worldPos: posB.clone().add(new THREE.Vector3(0, 0.95, 0)),
+        });
+      }
     }
 
     // 2. Initial Planning Point (IPP) beacon at (0, 0)
@@ -645,6 +910,7 @@ export const Terrain3DCanvas: React.FC<Terrain3DCanvasProps> = ({
       const sPos = localToWorld(s.position.eastMeters, s.position.northMeters, 0.55);
       const assign = mission.assignments.find((a) => a.searcherId === s.id);
       const env = mission.envelopes.find((e) => e.searcherId === s.id);
+      const isSim = s.isSimulated === true;
 
       const beaconColor =
         assign?.role === "upwind_caller"
@@ -667,15 +933,33 @@ export const Terrain3DCanvas: React.FC<Terrain3DCanvasProps> = ({
       pin.position.copy(sPos).add(new THREE.Vector3(0, 0.55, 0));
       ctx.overlayGroup.add(pin);
 
-      // Label ALL active searchers (2D AABB de-collision keeps every pin crisp and non-overlapping!)
-      const shortName =
-        assign?.role === "upwind_caller"
-          ? `${s.callsign.split(" ")[0]} · UPWIND`
-          : assign?.role === "downwind_listener"
-            ? `${s.callsign.split(" ")[0]} · DOWNWIND`
-            : s.measuredAmbientDb && s.measuredAmbientDb >= 55
-              ? `${s.callsign.split(" ")[0]} · ${s.measuredAmbientDb}dB`
-              : s.callsign.split(" ")[0]!;
+      // Honest SIM vs LIVE badges for every active searcher (2D AABB de-collision keeps every pin non-overlapping!)
+      const rawBase = (s.callsign.split(" ")[0] || s.callsign || s.id).replace(/\[SIM\]$/i, "").trim();
+      const baseName = rawBase || s.id;
+      let shortName: string;
+      if (isSim) {
+        if (assign?.role === "upwind_caller") {
+          shortName = `${baseName} · UPWIND [SIM]`;
+        } else if (assign?.role === "downwind_listener") {
+          shortName = `${baseName} · DOWNWIND [SIM]`;
+        } else if (typeof s.measuredAmbientDb === "number" && s.measuredAmbientDb >= 55) {
+          shortName = `${baseName} · ${Math.round(s.measuredAmbientDb)}dB [SIM]`;
+        } else {
+          shortName = `${baseName} [SIM]`;
+        }
+      } else {
+        const liveTag = s.isOnline ? "LIVE" : "OFFLINE";
+        if (assign?.role === "upwind_caller") {
+          shortName = `${baseName} · UPWIND · ${liveTag}`;
+        } else if (assign?.role === "downwind_listener") {
+          shortName = `${baseName} · DOWNWIND · ${liveTag}`;
+        } else if (typeof s.measuredAmbientDb === "number" && s.measuredAmbientDb >= 55) {
+          shortName = `${baseName} · ${Math.round(s.measuredAmbientDb)}dB · ${liveTag}`;
+        } else {
+          shortName = `${baseName} · ${liveTag}`;
+        }
+      }
+
       nextPinSpecs.push({
         id: `s-${s.id}`,
         text: shortName,
@@ -685,6 +969,7 @@ export const Terrain3DCanvas: React.FC<Terrain3DCanvasProps> = ({
             : assign?.role === "downwind_listener"
               ? "listener"
               : "sweeper",
+        isLive: !isSim && s.isOnline,
         worldPos: sPos.clone().add(new THREE.Vector3(0, 1.5, 0)),
       });
 
@@ -750,45 +1035,205 @@ export const Terrain3DCanvas: React.FC<Terrain3DCanvasProps> = ({
       }
     }
 
-    // 4. Starlink Mini Ridge Relay Mast + Elevated Emerald LOS Beam Arcs
-    if (mission.relayDeployed && mission.relaySummary) {
+    // 3b. Glowing Cyan-Emerald 3D Acoustic Bridge Arc between cooperationGrid caller & listener
+    if (showCooperation && mission.cooperationGrid) {
+      const coop = mission.cooperationGrid;
+      const caller = mission.searchers.find((s) => s.id === coop.callerId);
+      const listener = mission.searchers.find((s) => s.id === coop.listenerId);
+      if (caller && listener) {
+        const callerPos = localToWorld(caller.position.eastMeters, caller.position.northMeters, 0.85);
+        const listenerPos = localToWorld(listener.position.eastMeters, listener.position.northMeters, 0.85);
+
+        let maxRidgeY = Math.max(callerPos.y, listenerPos.y);
+        for (let k = 1; k <= 7; k++) {
+          const frac = k / 8;
+          const sampleE =
+            caller.position.eastMeters + (listener.position.eastMeters - caller.position.eastMeters) * frac;
+          const sampleN =
+            caller.position.northMeters + (listener.position.northMeters - caller.position.northMeters) * frac;
+          const ptY = localToWorld(sampleE, sampleN, 0).y;
+          if (ptY > maxRidgeY) maxRidgeY = ptY;
+        }
+
+        const chordDist = callerPos.distanceTo(listenerPos);
+        const arcLift = Math.min(6.4, Math.max(2.6, chordDist * 0.24));
+        const controlPt = callerPos.clone().lerp(listenerPos, 0.5);
+        controlPt.y = Math.max(maxRidgeY + 2.0, (callerPos.y + listenerPos.y) * 0.5 + arcLift);
+
+        const bridgeCurve = new THREE.QuadraticBezierCurve3(callerPos, controlPt, listenerPos);
+
+        const outerTube = new THREE.Mesh(
+          new THREE.TubeGeometry(bridgeCurve, 48, 0.16, 10, false),
+          new THREE.MeshBasicMaterial({
+            color: 0x10b981,
+            transparent: true,
+            opacity: 0.34,
+            depthWrite: false,
+          })
+        );
+        ctx.overlayGroup.add(outerTube);
+
+        const innerTube = new THREE.Mesh(
+          new THREE.TubeGeometry(bridgeCurve, 48, 0.06, 8, false),
+          new THREE.MeshBasicMaterial({
+            color: 0x2dd4bf,
+            transparent: true,
+            opacity: 0.94,
+          })
+        );
+        ctx.overlayGroup.add(innerTube);
+
+        for (const [epPos, epColor] of [
+          [callerPos, 0x2dd4bf],
+          [listenerPos, 0x10b981],
+        ] as const) {
+          const epRing = new THREE.Mesh(
+            new THREE.RingGeometry(0.65, 0.95, 28),
+            new THREE.MeshBasicMaterial({
+              color: epColor,
+              side: THREE.DoubleSide,
+              transparent: true,
+              opacity: 0.85,
+              depthWrite: false,
+            })
+          );
+          epRing.rotation.x = -Math.PI / 2;
+          epRing.position.set(epPos.x, epPos.y - 0.35, epPos.z);
+          ctx.overlayGroup.add(epRing);
+        }
+
+        for (const phaseOffset of [0, 0.33, 0.66]) {
+          const bead = new THREE.Mesh(
+            new THREE.SphereGeometry(0.17, 10, 10),
+            new THREE.MeshBasicMaterial({
+              color: 0x67e8f9,
+              transparent: true,
+              opacity: 0.92,
+            })
+          );
+          ctx.overlayGroup.add(bead);
+          ctx.bridgePulses.push({ mesh: bead, curve: bridgeCurve, phaseOffset });
+        }
+      }
+    }
+
+    // 4. Ridge Relay Mast: solid emerald when deployed, translucent dashed amber-emerald when proposed
+    if (mission.relaySummary && mission.relaySummary.status === "recommended") {
       const rp = mission.relaySummary.recommendedPoint;
       const rPos = localToWorld(rp.eastMeters, rp.northMeters, 0.2);
       const mastTop = rPos.clone().add(new THREE.Vector3(0, 3.2, 0));
+      const deployed = Boolean(mission.relayDeployed);
 
-      const mast = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.14, 0.24, 3.2, 10),
-        new THREE.MeshStandardMaterial({ color: 0x2ec486, emissive: 0x2ec486, emissiveIntensity: 0.65 })
-      );
-      mast.position.copy(rPos).add(new THREE.Vector3(0, 1.6, 0));
-      ctx.overlayGroup.add(mast);
-
-      const halo = new THREE.Mesh(
-        new THREE.RingGeometry(1.2, 1.65, 36),
-        new THREE.MeshBasicMaterial({ color: 0x2ec486, side: THREE.DoubleSide, transparent: true, opacity: 0.85 })
-      );
-      halo.rotation.x = -Math.PI / 2;
-      halo.position.copy(rPos).add(new THREE.Vector3(0, 0.24, 0));
-      ctx.overlayGroup.add(halo);
-
-      // Draw LOS link beams from Starlink Ridge Relay to active searchers
-      for (const s of mission.searchers.slice(0, 4)) {
-        const sTop = localToWorld(s.position.eastMeters, s.position.northMeters, 0.9);
-        const beamGeom = new THREE.BufferGeometry().setFromPoints([mastTop, sTop]);
-        ctx.overlayGroup.add(
-          new THREE.Line(
-            beamGeom,
-            new THREE.LineBasicMaterial({ color: 0x34d399, transparent: true, opacity: 0.45 })
-          )
+      if (deployed) {
+        const mast = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.14, 0.24, 3.2, 10),
+          new THREE.MeshStandardMaterial({ color: 0x2ec486, emissive: 0x2ec486, emissiveIntensity: 0.65 })
         );
-      }
+        mast.position.copy(rPos).add(new THREE.Vector3(0, 1.6, 0));
+        ctx.overlayGroup.add(mast);
 
-      nextPinSpecs.push({
-        id: "starlink-relay",
-        text: `STARLINK ${mission.relaySummary.recommendedElevMeters}m (+${mission.relaySummary.gainPct.toFixed(0)}%)`,
-        variant: "relay",
-        worldPos: mastTop.clone().add(new THREE.Vector3(0, 0.6, 0)),
-      });
+        const halo = new THREE.Mesh(
+          new THREE.RingGeometry(1.2, 1.65, 36),
+          new THREE.MeshBasicMaterial({ color: 0x2ec486, side: THREE.DoubleSide, transparent: true, opacity: 0.85 })
+        );
+        halo.rotation.x = -Math.PI / 2;
+        halo.position.copy(rPos).add(new THREE.Vector3(0, 0.24, 0));
+        ctx.overlayGroup.add(halo);
+
+        for (const s of mission.searchers.slice(0, 4)) {
+          const sTop = localToWorld(s.position.eastMeters, s.position.northMeters, 0.9);
+          const beamGeom = new THREE.BufferGeometry().setFromPoints([mastTop, sTop]);
+          ctx.overlayGroup.add(
+            new THREE.Line(
+              beamGeom,
+              new THREE.LineBasicMaterial({ color: 0x34d399, transparent: true, opacity: 0.45 })
+            )
+          );
+        }
+
+        nextPinSpecs.push({
+          id: "ridge-relay",
+          text: `RIDGE RELAY ${mission.relaySummary.recommendedElevMeters}m (+${mission.relaySummary.gainPct.toFixed(0)}%)`,
+          variant: "relay",
+          worldPos: mastTop.clone().add(new THREE.Vector3(0, 0.6, 0)),
+        });
+      } else {
+        const proposedMast = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.14, 0.24, 3.2, 10),
+          new THREE.MeshStandardMaterial({
+            color: 0x34d399,
+            emissive: 0xf59e0b,
+            emissiveIntensity: 0.45,
+            transparent: true,
+            opacity: 0.44,
+            depthWrite: false,
+          })
+        );
+        proposedMast.position.copy(rPos).add(new THREE.Vector3(0, 1.6, 0));
+        ctx.overlayGroup.add(proposedMast);
+
+        const softHalo = new THREE.Mesh(
+          new THREE.RingGeometry(1.05, 1.38, 36),
+          new THREE.MeshBasicMaterial({
+            color: 0x2ec486,
+            side: THREE.DoubleSide,
+            transparent: true,
+            opacity: 0.28,
+            depthWrite: false,
+          })
+        );
+        softHalo.rotation.x = -Math.PI / 2;
+        softHalo.position.copy(rPos).add(new THREE.Vector3(0, 0.22, 0));
+        ctx.overlayGroup.add(softHalo);
+
+        const ringSegs = 40;
+        const ringPts: THREE.Vector3[] = [];
+        for (let i = 0; i <= ringSegs; i++) {
+          const ang = (i / ringSegs) * Math.PI * 2;
+          ringPts.push(
+            new THREE.Vector3(
+              rPos.x + Math.cos(ang) * 1.65,
+              rPos.y + 0.26,
+              rPos.z + Math.sin(ang) * 1.65
+            )
+          );
+        }
+        const dashedRing = new THREE.Line(
+          new THREE.BufferGeometry().setFromPoints(ringPts),
+          new THREE.LineDashedMaterial({
+            color: 0xf59e0b,
+            dashSize: 0.42,
+            gapSize: 0.28,
+            transparent: true,
+            opacity: 0.88,
+          })
+        );
+        dashedRing.computeLineDistances();
+        ctx.overlayGroup.add(dashedRing);
+
+        for (const s of mission.searchers.slice(0, 4)) {
+          const sTop = localToWorld(s.position.eastMeters, s.position.northMeters, 0.9);
+          const beamLine = new THREE.Line(
+            new THREE.BufferGeometry().setFromPoints([mastTop, sTop]),
+            new THREE.LineDashedMaterial({
+              color: 0xf59e0b,
+              dashSize: 0.55,
+              gapSize: 0.4,
+              transparent: true,
+              opacity: 0.36,
+            })
+          );
+          beamLine.computeLineDistances();
+          ctx.overlayGroup.add(beamLine);
+        }
+
+        nextPinSpecs.push({
+          id: "ridge-relay",
+          text: `PROPOSED RIDGE ${mission.relaySummary.recommendedElevMeters}m (+${mission.relaySummary.gainPct.toFixed(0)}%)`,
+          variant: "relayProposed",
+          worldPos: mastTop.clone().add(new THREE.Vector3(0, 0.6, 0)),
+        });
+      }
     }
 
     // 5. Synchronized TDOA Acoustic Canyon Lock Beacon + Dual Expanding Wavefront Rings + Sensor Rays
@@ -815,7 +1260,12 @@ export const Terrain3DCanvas: React.FC<Terrain3DCanvasProps> = ({
       }
 
       // Draw acoustic triangulation rays from contributing sensors into the TDOA lock pocket
-      for (const s of mission.searchers.slice(0, 4)) {
+      const contribSet = new Set(mission.lastTdoa.contributingSensorIds ?? []);
+      const contribSearchers = mission.searchers.filter(
+        (s) => contribSet.has(s.id) || contribSet.has(s.callsign)
+      );
+      const raySources = contribSearchers.length > 0 ? contribSearchers : mission.searchers.slice(0, 4);
+      for (const s of raySources) {
         const sPt = localToWorld(s.position.eastMeters, s.position.northMeters, 0.6);
         const rayGeom = new THREE.BufferGeometry().setFromPoints([sPt, lPos]);
         ctx.overlayGroup.add(
@@ -828,52 +1278,68 @@ export const Terrain3DCanvas: React.FC<Terrain3DCanvasProps> = ({
 
       nextPinSpecs.push({
         id: "tdoa-lock",
-        text: `TDOA LOCK ±${mission.lastTdoa.uncertaintyRadiusMeters}m`,
+        text: mission.lastTdoa.isSimulatedDrill
+          ? `TDOA DRILL ±${mission.lastTdoa.uncertaintyRadiusMeters}m [SIM]`
+          : `TDOA LOCK ±${mission.lastTdoa.uncertaintyRadiusMeters}m`,
         variant: "tdoa",
         worldPos: lPos.clone().add(new THREE.Vector3(0, 5.1, 0)),
       });
     }
 
-    // 6. Clues & Aerial Drone Pins
+    // 6. Clues & Georeferenced-Only Aerial Drone Pins
     for (const c of mission.clues) {
+      if (c.retracted || c.firewall.disposition === "retracted") continue;
       const cPos = localToWorld(c.assessment.location.eastMeters, c.assessment.location.northMeters, 0.55);
-      const isDecoy = c.firewall.verdict === "quarantined_decoy";
+      const isDecoy =
+        c.firewall.disposition === "quarantined" || c.firewall.verdict === "quarantined_decoy";
+      const isPreview = c.firewall.disposition === "uncertain_preview";
       const marker = new THREE.Mesh(
-        new THREE.OctahedronGeometry(isDecoy ? 0.3 : 0.5),
+        new THREE.OctahedronGeometry(isDecoy ? 0.3 : isPreview ? 0.4 : 0.5),
         new THREE.MeshStandardMaterial({
-          color: isDecoy ? 0x64748b : 0x2ec486,
-          emissive: isDecoy ? 0x334155 : 0x2ec486,
-          emissiveIntensity: isDecoy ? 0.25 : 0.6,
+          color: isDecoy ? 0x64748b : isPreview ? 0xf59e0b : 0x2ec486,
+          emissive: isDecoy ? 0x334155 : isPreview ? 0xd97706 : 0x2ec486,
+          emissiveIntensity: isDecoy ? 0.25 : isPreview ? 0.45 : 0.6,
+          transparent: isPreview,
+          opacity: isPreview ? 0.68 : 1.0,
         })
       );
       marker.position.copy(cPos);
       ctx.overlayGroup.add(marker);
     }
 
+    // Only place 3D aerial spheres for dronePins that carry a verified georeferenced `d.location`
+    // (image-space-only pins live in the Evidence card's image viewer, never hallucinated onto random 3D coordinates!)
     for (const d of mission.dronePins) {
+      if (
+        !d.location ||
+        !Number.isFinite(d.location.eastMeters) ||
+        !Number.isFinite(d.location.northMeters)
+      ) {
+        continue;
+      }
       const dPos = localToWorld(d.location.eastMeters, d.location.northMeters, 1.5);
       const pin = new THREE.Mesh(
         new THREE.SphereGeometry(0.4, 14, 14),
-        new THREE.MeshBasicMaterial({ color: 0xf59e0b })
+        new THREE.MeshBasicMaterial({ color: d.decisionVerified ? 0xf59e0b : 0x94a3b8 })
       );
       pin.position.copy(dPos);
       ctx.overlayGroup.add(pin);
     }
 
     pinSpecsRef.current = nextPinSpecs;
-    setPinLabels(nextPinSpecs.map(({ id, text, variant }) => ({ id, text, variant })));
-  }, [mission, showRfShadows, showAcoustics, webglFallback]);
+    setPinLabels(nextPinSpecs.map(({ id, text, variant, isLive }) => ({ id, text, variant, isLive })));
+  }, [mission, showRfShadows, showAcoustics, showCooperation, counterfactualDiff, webglFallback]);
 
   const fallbackCanvasRef = useRef<HTMLCanvasElement | null>(null);
   useEffect(() => {
     if (!webglFallback || !fallbackCanvasRef.current) return;
-    const topo = buildTopoTextureCanvas(mission, showRfShadows);
+    const topo = buildTopoTextureCanvas(mission, showRfShadows, showCooperation, counterfactualDiff);
     const out = fallbackCanvasRef.current;
     out.width = 960;
     out.height = 960;
     const ctx = out.getContext("2d")!;
     ctx.drawImage(topo, 0, 0, out.width, out.height);
-  }, [webglFallback, mission, showRfShadows]);
+  }, [webglFallback, mission, showRfShadows, showCooperation, counterfactualDiff]);
 
   if (webglFallback) {
     return (
@@ -882,6 +1348,44 @@ export const Terrain3DCanvas: React.FC<Terrain3DCanvasProps> = ({
       </div>
     );
   }
+
+  const getPinLabelClass = (variant: PinVariant): string => {
+    if (variant === "relayProposed") return "map-pin-label relay";
+    if (variant === "branchA") return "map-pin-label caller";
+    if (variant === "branchB") return "map-pin-label sweeper";
+    return `map-pin-label ${variant}`;
+  };
+
+  const getPinLabelStyle = (variant: PinVariant, isLive?: boolean): React.CSSProperties | undefined => {
+    if (variant === "relayProposed") {
+      return {
+        borderColor: "rgba(245, 158, 11, 0.82)",
+        borderStyle: "dashed",
+        color: "#fde68a",
+      };
+    }
+    if (variant === "branchA") {
+      return {
+        background: "rgba(124, 34, 12, 0.9)",
+        borderColor: "#ff7043",
+        color: "#fff3e0",
+      };
+    }
+    if (variant === "branchB") {
+      return {
+        background: "rgba(8, 51, 68, 0.9)",
+        borderColor: "#22d3ee",
+        color: "#cffafe",
+      };
+    }
+    if (isLive && variant === "sweeper") {
+      return {
+        borderColor: "rgba(56, 189, 248, 0.8)",
+        color: "#e0f2fe",
+      };
+    }
+    return undefined;
+  };
 
   return (
     <>
@@ -909,7 +1413,8 @@ export const Terrain3DCanvas: React.FC<Terrain3DCanvasProps> = ({
               if (el) labelElsRef.current.set(lbl.id, el);
               else labelElsRef.current.delete(lbl.id);
             }}
-            className={`map-pin-label ${lbl.variant}`}
+            className={getPinLabelClass(lbl.variant)}
+            style={getPinLabelStyle(lbl.variant, lbl.isLive)}
           >
             {lbl.text}
           </div>

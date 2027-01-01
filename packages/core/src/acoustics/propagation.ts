@@ -4,6 +4,7 @@ import {
   raycastTerrainBarrier,
 } from "../terrain/terrarium.js";
 import type {
+  AcousticCooperationGrid,
   AcousticEnvelope,
   LocalPointMeters,
   LostPersonBehaviorProfile,
@@ -235,6 +236,421 @@ export function computeAcousticEnvelope(params: {
   };
 }
 
+function getEffectiveSearcherAmbientDb(
+  terrain: TerrainGrid,
+  searcher: SearcherState,
+  weather: WeatherConditions
+): number {
+  return typeof searcher.measuredAmbientDb === "number" &&
+    Number.isFinite(searcher.measuredAmbientDb)
+    ? searcher.measuredAmbientDb
+    : estimateAmbientNoiseDb(terrain, searcher.position, weather);
+}
+
+/**
+ * Exact acoustic audibility predicate using `computeReceivedSoundLevelDb` with an
+ * airtight mathematical upper-bound short-circuit (zero approximation error because
+ * windDeltaDb <= 6.5 and diffractionLossDb >= 0 in `computeReceivedSoundLevelDb`).
+ */
+function canHearAcousticSignal(
+  terrain: TerrainGrid,
+  sender: LocalPointMeters,
+  receiver: LocalPointMeters,
+  sourceLevelAt1mDb: number,
+  thresholdDb: number,
+  weather: WeatherConditions
+): boolean {
+  const dx = receiver.eastMeters - sender.eastMeters;
+  const dy = receiver.northMeters - sender.northMeters;
+  const distMeters = Math.max(1, Math.hypot(dx, dy));
+  const midCell = pointToCellIndex(
+    terrain,
+    (sender.eastMeters + receiver.eastMeters) * 0.5,
+    (sender.northMeters + receiver.northMeters) * 0.5
+  );
+  const canopy = terrain.canopyDensity[midCell.index] ?? 0.4;
+  const maxWindBoost = weather.windSpeedMps > 0.25 ? 6.5 : 0;
+  const maxPossibleDb =
+    sourceLevelAt1mDb -
+    20 * Math.log10(distMeters) -
+    (0.006 + 0.028 * canopy) * distMeters +
+    maxWindBoost;
+  if (maxPossibleDb + 1e-9 < thresholdDb) {
+    return false;
+  }
+
+  const { receivedDb } = computeReceivedSoundLevelDb({
+    terrain,
+    sender,
+    receiver,
+    sourceLevelAt1mDb,
+    weather,
+  });
+  return receivedDb >= thresholdDb;
+}
+
+function computeSearcherOneWayMasks(params: {
+  terrain: TerrainGrid;
+  searcher: SearcherState;
+  weather: WeatherConditions;
+  profile: LostPersonBehaviorProfile;
+  cellCenters: LocalPointMeters[];
+  subjectAmbientByCell: Float64Array;
+}): { callMask: Uint8Array; replyMask: Uint8Array } {
+  const { terrain, searcher, weather, profile, cellCenters, subjectAmbientByCell } = params;
+  const cellCount = terrain.cols * terrain.rows;
+  const callMask = new Uint8Array(cellCount);
+  const replyMask = new Uint8Array(cellCount);
+
+  if (!searcher.isOnline) {
+    return { callMask, replyMask };
+  }
+
+  const searcherAmbientDb = getEffectiveSearcherAmbientDb(terrain, searcher, weather);
+  const replyThresholdDb = searcherAmbientDb + searcher.detectionSnrThresholdDb;
+
+  for (let c = 0; c < cellCount; c++) {
+    const cellPt = cellCenters[c]!;
+    const callThresholdDb = (subjectAmbientByCell[c] ?? 0) + 4;
+    if (
+      canHearAcousticSignal(
+        terrain,
+        searcher.position,
+        cellPt,
+        searcher.calloutSourceLevelDb,
+        callThresholdDb,
+        weather
+      )
+    ) {
+      callMask[c] = 1;
+    }
+
+    if (
+      canHearAcousticSignal(
+        terrain,
+        cellPt,
+        searcher.position,
+        profile.replySourceLevelDb,
+        replyThresholdDb,
+        weather
+      )
+    ) {
+      replyMask[c] = 1;
+    }
+  }
+
+  return { callMask, replyMask };
+}
+
+function buildCooperationGridFromMasks(params: {
+  caller: SearcherState;
+  listener: SearcherState;
+  poaGrid: Float64Array;
+  callerCallMask: Uint8Array;
+  callerReplyMask: Uint8Array;
+  listenerCallMask: Uint8Array;
+  listenerReplyMask: Uint8Array;
+  cellCount: number;
+}): AcousticCooperationGrid {
+  const {
+    caller,
+    listener,
+    poaGrid,
+    callerCallMask,
+    callerReplyMask,
+    listenerCallMask,
+    listenerReplyMask,
+    cellCount,
+  } = params;
+
+  const callerCoverageMask = new Array<number>(cellCount);
+  const listenerReplyMaskOut = new Array<number>(cellCount);
+  const soloTwoWayMask = new Array<number>(cellCount);
+  const additionalPairedMask = new Array<number>(cellCount);
+
+  let soloPoaMass = 0;
+  let pairedTotalPoaMass = 0;
+  let additionalPairedPoaMass = 0;
+
+  for (let c = 0; c < cellCount; c++) {
+    const cI = callerCallMask[c] === 1;
+    const rI = callerReplyMask[c] === 1;
+    const cJ = listenerCallMask[c] === 1;
+    const rJ = listenerReplyMask[c] === 1;
+
+    const soloI = cI && rI;
+    const soloJ = cJ && rJ;
+    const soloTwoWay = soloI || soloJ;
+    const pairedSplit = cI && rJ;
+    const additionalPaired = pairedSplit && !soloTwoWay;
+
+    callerCoverageMask[c] = cI ? 1 : 0;
+    listenerReplyMaskOut[c] = rJ ? 1 : 0;
+    soloTwoWayMask[c] = soloTwoWay ? 1 : 0;
+    additionalPairedMask[c] = additionalPaired ? 1 : 0;
+
+    const poa = poaGrid[c] ?? 0;
+    if (soloTwoWay) {
+      soloPoaMass += poa;
+    }
+    if (pairedSplit || soloTwoWay) {
+      pairedTotalPoaMass += poa;
+    }
+    if (additionalPaired) {
+      additionalPairedPoaMass += poa;
+    }
+  }
+
+  return {
+    callerId: caller.id,
+    listenerId: listener.id,
+    callerCallsign: caller.callsign,
+    listenerCallsign: listener.callsign,
+    callerCoverageMask,
+    listenerReplyMask: listenerReplyMaskOut,
+    soloTwoWayMask,
+    additionalPairedMask,
+    soloPoaMass,
+    pairedTotalPoaMass,
+    additionalPairedPoaMass,
+    computedAtUnixMs: Date.now(),
+  };
+}
+
+/**
+ * Computes exact grid-wide split acoustic cooperation between an ordered `(caller, listener)` pair:
+ * - Respects full wind refraction asymmetry and 3D DEM ridge diffraction via `computeReceivedSoundLevelDb`
+ * - Offline searchers immediately yield zero masks and zero POA masses
+ * - Separates cells reachable by either solo searcher (`soloTwoWayMask`) from cells unlocked ONLY by
+ *   split `caller -> subject -> listener` cooperation (`additionalPairedMask`).
+ */
+export function computeSplitAcousticCooperation(params: {
+  terrain: TerrainGrid;
+  poaGrid: Float64Array;
+  caller: SearcherState;
+  listener: SearcherState;
+  weather: WeatherConditions;
+  profile: LostPersonBehaviorProfile;
+  useFamiliarVoiceCallout?: boolean;
+}): AcousticCooperationGrid {
+  const { terrain, poaGrid, caller, listener, weather, profile } = params;
+  const cellCount = terrain.cols * terrain.rows;
+
+  if (!caller.isOnline || !listener.isOnline) {
+    return {
+      callerId: caller.id,
+      listenerId: listener.id,
+      callerCallsign: caller.callsign,
+      listenerCallsign: listener.callsign,
+      callerCoverageMask: new Array<number>(cellCount).fill(0),
+      listenerReplyMask: new Array<number>(cellCount).fill(0),
+      soloTwoWayMask: new Array<number>(cellCount).fill(0),
+      additionalPairedMask: new Array<number>(cellCount).fill(0),
+      soloPoaMass: 0,
+      pairedTotalPoaMass: 0,
+      additionalPairedPoaMass: 0,
+      computedAtUnixMs: Date.now(),
+    };
+  }
+
+  const callerAmbientDb = getEffectiveSearcherAmbientDb(terrain, caller, weather);
+  const listenerAmbientDb = getEffectiveSearcherAmbientDb(terrain, listener, weather);
+  const callerReplyThresholdDb = callerAmbientDb + caller.detectionSnrThresholdDb;
+  const listenerReplyThresholdDb = listenerAmbientDb + listener.detectionSnrThresholdDb;
+
+  const callerCoverageMask = new Array<number>(cellCount);
+  const listenerReplyMask = new Array<number>(cellCount);
+  const soloTwoWayMask = new Array<number>(cellCount);
+  const additionalPairedMask = new Array<number>(cellCount);
+
+  let soloPoaMass = 0;
+  let pairedTotalPoaMass = 0;
+  let additionalPairedPoaMass = 0;
+
+  for (let c = 0; c < cellCount; c++) {
+    const cellPt = cellIndexToLocalCenter(terrain, c);
+    const subjectAmbientDb = estimateAmbientNoiseDb(terrain, cellPt, weather);
+    const callThresholdDb = subjectAmbientDb + 4;
+
+    const cI = canHearAcousticSignal(
+      terrain,
+      caller.position,
+      cellPt,
+      caller.calloutSourceLevelDb,
+      callThresholdDb,
+      weather
+    );
+    const rJ = canHearAcousticSignal(
+      terrain,
+      cellPt,
+      listener.position,
+      profile.replySourceLevelDb,
+      listenerReplyThresholdDb,
+      weather
+    );
+
+    // Exact short-circuit for solo checks: Solo_i requires C_i, Solo_j requires R_j
+    const soloI =
+      cI &&
+      canHearAcousticSignal(
+        terrain,
+        cellPt,
+        caller.position,
+        profile.replySourceLevelDb,
+        callerReplyThresholdDb,
+        weather
+      );
+    const soloJ =
+      !soloI &&
+      rJ &&
+      canHearAcousticSignal(
+        terrain,
+        listener.position,
+        cellPt,
+        listener.calloutSourceLevelDb,
+        callThresholdDb,
+        weather
+      );
+
+    const soloTwoWay = soloI || soloJ;
+    const pairedSplit = cI && rJ;
+    const additionalPaired = pairedSplit && !soloTwoWay;
+
+    callerCoverageMask[c] = cI ? 1 : 0;
+    listenerReplyMask[c] = rJ ? 1 : 0;
+    soloTwoWayMask[c] = soloTwoWay ? 1 : 0;
+    additionalPairedMask[c] = additionalPaired ? 1 : 0;
+
+    const poa = poaGrid[c] ?? 0;
+    if (soloTwoWay) {
+      soloPoaMass += poa;
+    }
+    if (pairedSplit || soloTwoWay) {
+      pairedTotalPoaMass += poa;
+    }
+    if (additionalPaired) {
+      additionalPairedPoaMass += poa;
+    }
+  }
+
+  return {
+    callerId: caller.id,
+    listenerId: listener.id,
+    callerCallsign: caller.callsign,
+    listenerCallsign: listener.callsign,
+    callerCoverageMask,
+    listenerReplyMask,
+    soloTwoWayMask,
+    additionalPairedMask,
+    soloPoaMass,
+    pairedTotalPoaMass,
+    additionalPairedPoaMass,
+    computedAtUnixMs: Date.now(),
+  };
+}
+
+/**
+ * Evaluates all ordered pairs of ONLINE searchers and returns the split-cooperation grid
+ * maximizing `additionalPairedPoaMass` (tie-breaking by `pairedTotalPoaMass`).
+ * Returns `null` when fewer than 2 online searchers are available.
+ */
+export function findBestCooperativePair(params: {
+  terrain: TerrainGrid;
+  poaGrid: Float64Array;
+  searchers: SearcherState[];
+  weather: WeatherConditions;
+  profile: LostPersonBehaviorProfile;
+  useFamiliarVoiceCallout?: boolean;
+}): AcousticCooperationGrid | null {
+  const { terrain, poaGrid, searchers, weather, profile } = params;
+  const onlineSearchers = searchers.filter((s) => s.isOnline);
+  if (onlineSearchers.length < 2) {
+    return null;
+  }
+
+  const cellCount = terrain.cols * terrain.rows;
+  const cellCenters = new Array<LocalPointMeters>(cellCount);
+  const subjectAmbientByCell = new Float64Array(cellCount);
+  for (let c = 0; c < cellCount; c++) {
+    const pt = cellIndexToLocalCenter(terrain, c);
+    cellCenters[c] = pt;
+    subjectAmbientByCell[c] = estimateAmbientNoiseDb(terrain, pt, weather);
+  }
+
+  const perSearcherMasks = onlineSearchers.map((searcher) =>
+    computeSearcherOneWayMasks({
+      terrain,
+      searcher,
+      weather,
+      profile,
+      cellCenters,
+      subjectAmbientByCell,
+    })
+  );
+
+  let bestPair: {
+    i: number;
+    j: number;
+    additionalPairedPoaMass: number;
+    pairedTotalPoaMass: number;
+  } | null = null;
+
+  const EPS = 1e-12;
+  for (let i = 0; i < onlineSearchers.length; i++) {
+    const mI = perSearcherMasks[i]!;
+    for (let j = 0; j < onlineSearchers.length; j++) {
+      if (i === j) continue;
+      const mJ = perSearcherMasks[j]!;
+
+      let pairedTotalPoaMass = 0;
+      let additionalPairedPoaMass = 0;
+
+      for (let c = 0; c < cellCount; c++) {
+        const poa = poaGrid[c] ?? 0;
+        if (poa <= 0) continue;
+        const cI = mI.callMask[c] === 1;
+        const rI = mI.replyMask[c] === 1;
+        const cJ = mJ.callMask[c] === 1;
+        const rJ = mJ.replyMask[c] === 1;
+        const soloTwoWay = (cI && rI) || (cJ && rJ);
+        const pairedSplit = cI && rJ;
+        if (pairedSplit || soloTwoWay) {
+          pairedTotalPoaMass += poa;
+          if (pairedSplit && !soloTwoWay) {
+            additionalPairedPoaMass += poa;
+          }
+        }
+      }
+
+      if (
+        bestPair === null ||
+        additionalPairedPoaMass > bestPair.additionalPairedPoaMass + EPS ||
+        (Math.abs(additionalPairedPoaMass - bestPair.additionalPairedPoaMass) <= EPS &&
+          pairedTotalPoaMass > bestPair.pairedTotalPoaMass + EPS)
+      ) {
+        bestPair = { i, j, additionalPairedPoaMass, pairedTotalPoaMass };
+      }
+    }
+  }
+
+  if (bestPair === null) {
+    return null;
+  }
+
+  const mCaller = perSearcherMasks[bestPair.i]!;
+  const mListener = perSearcherMasks[bestPair.j]!;
+  return buildCooperationGridFromMasks({
+    caller: onlineSearchers[bestPair.i]!,
+    listener: onlineSearchers[bestPair.j]!,
+    poaGrid,
+    callerCallMask: mCaller.callMask,
+    callerReplyMask: mCaller.replyMask,
+    listenerCallMask: mListener.callMask,
+    listenerReplyMask: mListener.replyMask,
+    cellCount,
+  });
+}
+
 /**
  * Dynamic Swarm Fan-Out & Spacing Optimizer:
  * - Assigns every connected searcher to non-overlapping high-POA sectors maximizing POS/minute
@@ -273,15 +689,39 @@ export function optimizeSwarmAssignments(params: {
   const windUx = Math.cos(windRad);
   const windUy = Math.sin(windRad);
 
-  // Pair first two foot/mounted searchers as Upwind Caller + Downwind Listener across peak hotspot in strong wind
+  const indexedSearchers = searchers.map((searcher, index) => ({
+    searcher,
+    envelope: envelopes[index]!,
+    index,
+  }));
+
+  // Priority comparator: online before offline, real human phones (!isSimulated) before simulated teams
+  const comparePriority = (
+    a: (typeof indexedSearchers)[number],
+    b: (typeof indexedSearchers)[number]
+  ): number => {
+    const onlineDelta = Number(!a.searcher.isOnline) - Number(!b.searcher.isOnline);
+    if (onlineDelta !== 0) return onlineDelta;
+    const simDelta = Number(Boolean(a.searcher.isSimulated)) - Number(Boolean(b.searcher.isSimulated));
+    if (simDelta !== 0) return simDelta;
+    return a.index - b.index;
+  };
+
+  // Pair first two eligible ONLINE searchers (real phones prioritized ahead of simulated teams)
+  // as Upwind Caller + Downwind Listener across peak hotspot in strong wind.
+  // Offline searchers are NEVER selected for the upwind/downwind acoustic pair.
+  const eligiblePairPool = indexedSearchers
+    .filter((entry) => entry.searcher.isOnline)
+    .sort(comparePriority);
+
   const pairedIds = new Set<string>();
-  if (strongWind && searchers.length >= 2) {
+  if (strongWind && eligiblePairPool.length >= 2) {
     const topHotspot = twin.getHotspots(1)[0];
     if (topHotspot) {
-      const s0 = searchers[0]!;
-      const s1 = searchers[1]!;
-      const e0 = envelopes[0]!;
-      const e1 = envelopes[1]!;
+      const s0 = eligiblePairPool[0]!.searcher;
+      const s1 = eligiblePairPool[1]!.searcher;
+      const e0 = eligiblePairPool[0]!.envelope;
+      const e1 = eligiblePairPool[1]!.envelope;
       const avgSpacing = Math.max(
         25,
         Math.round(Math.min(e0.effectiveSweepWidthMeters, e1.effectiveSweepWidthMeters) * 0.88)
@@ -322,10 +762,9 @@ export function optimizeSwarmAssignments(params: {
     }
   }
 
-  for (let i = 0; i < searchers.length; i++) {
-    const searcher = searchers[i]!;
+  const prioritizedRemaining = [...indexedSearchers].sort(comparePriority);
+  for (const { searcher, envelope: env } of prioritizedRemaining) {
     if (pairedIds.has(searcher.id)) continue;
-    const env = envelopes[i]!;
 
     // Find highest POS-per-travel-time cell remaining in residualPoa
     let bestScore = -1;

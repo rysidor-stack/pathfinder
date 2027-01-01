@@ -13,6 +13,11 @@ export {
   type SatelliteMicroPacket,
 } from "./microPacket.js";
 
+export interface CellTower {
+  position: LocalPointMeters;
+  antennaHeightMeters: number;
+}
+
 export interface RelayOptimizationResult {
   baselineCoverageFractionOfPoa: number;
   optimizedCoverageFractionOfPoa: number;
@@ -24,48 +29,44 @@ export interface RelayOptimizationResult {
   baselineSignalGrid: Float32Array;
 }
 
-/**
- * Evaluates candidate high-point ridges on the real 3D DEM to find the single best placement
- * for a portable Starlink Mini / mobile hotspot Ridge Relay node, maximizing RF line-of-sight
- * weighted by where the active POA probability mass actually lives.
- */
-export function optimizeRidgeRelayPlacement(params: {
-  terrain: TerrainGrid;
-  poaGrid: Float64Array;
-  existingTowers: Array<{ position: LocalPointMeters; antennaHeightMeters: number }>;
-  relayAntennaHeightMeters?: number;
-  candidateCount?: number;
-}): RelayOptimizationResult {
-  const { terrain, poaGrid, existingTowers } = params;
-  const relayHeight = params.relayAntennaHeightMeters ?? 3.5; // Tripod / vehicle roof Starlink Mini + directional Wi-Fi/LTE relay
-  const candidateCount = params.candidateCount ?? 12;
+export interface RobustMinimaxRelayResult {
+  status: "recommended" | "no_positive_gain";
+  recommendedPoint?: LocalPointMeters;
+  recommendedElevMeters?: number;
+  worstCaseGainPct: number;
+  perScenarioBaselinePct: number[];
+  perScenarioOptimizedPct: number[];
+  perScenarioGainPct: number[];
+  bestCandidateSignalGrid?: Float32Array;
+}
 
-  const baselineSignalGrid = computeCellShadowGrid(terrain, existingTowers);
+function computePoaWeightedCoverage(poaGrid: Float64Array, sigGrid: Float32Array): number {
+  let coveredPoa = 0;
+  let totalPoa = 0;
+  for (let i = 0; i < poaGrid.length; i++) {
+    const p = poaGrid[i] ?? 0;
+    if (p <= 0) continue;
+    totalPoa += p;
+    // >= 0.30 signal threshold = usable mobile data / VoIP / hotspot link
+    if ((sigGrid[i] ?? 0) >= 0.3) coveredPoa += p;
+  }
+  return totalPoa > 0 ? coveredPoa / totalPoa : 0;
+}
 
-  const poaWeightedCoverage = (sigGrid: Float32Array): number => {
-    let coveredPoa = 0;
-    let totalPoa = 0;
-    for (let i = 0; i < poaGrid.length; i++) {
-      const p = poaGrid[i] ?? 0;
-      if (p <= 0) continue;
-      totalPoa += p;
-      // >= 0.30 signal threshold = usable mobile data / VoIP / hotspot link
-      if ((sigGrid[i] ?? 0) >= 0.3) coveredPoa += p;
-    }
-    return totalPoa > 0 ? coveredPoa / totalPoa : 0;
-  };
-
-  const baselineCov = poaWeightedCoverage(baselineSignalGrid);
-
-  // Select top spatially-separated ridge high points across the terrain (stride 4 cells)
+function selectReachableRidgeCandidates(
+  terrain: TerrainGrid,
+  candidateCount: number
+): Array<{ idx: number; elev: number; pt: LocalPointMeters }> {
+  const maxSlopeTan = Math.tan((32 * Math.PI) / 180);
   const peaks: Array<{ idx: number; elev: number; pt: LocalPointMeters }> = [];
   const stride = Math.max(2, Math.floor(Math.min(terrain.cols, terrain.rows) / 16));
+
   for (let r = stride; r < terrain.rows - stride; r += stride) {
     for (let c = stride; c < terrain.cols - stride; c += stride) {
       const idx = r * terrain.cols + c;
       const slope = terrain.slopeTan[idx] ?? 0;
       // Must be reachable by a hasty relay team or ATV/truck (slope <= 32 deg)
-      if (slope > Math.tan((32 * Math.PI) / 180)) continue;
+      if (slope > maxSlopeTan) continue;
       peaks.push({
         idx,
         elev: terrain.elevMeters[idx] ?? 0,
@@ -73,6 +74,23 @@ export function optimizeRidgeRelayPlacement(params: {
       });
     }
   }
+
+  // Fallback for very small grids where stride skips all interior cells
+  if (peaks.length === 0) {
+    for (let r = 0; r < terrain.rows; r++) {
+      for (let c = 0; c < terrain.cols; c++) {
+        const idx = r * terrain.cols + c;
+        const slope = terrain.slopeTan[idx] ?? 0;
+        if (slope > maxSlopeTan) continue;
+        peaks.push({
+          idx,
+          elev: terrain.elevMeters[idx] ?? 0,
+          pt: cellIndexToLocalCenter(terrain, idx),
+        });
+      }
+    }
+  }
+
   peaks.sort((a, b) => b.elev - a.elev);
 
   // Keep top spatially distinct ridge candidates (>= 300m apart)
@@ -92,17 +110,107 @@ export function optimizeRidgeRelayPlacement(params: {
     }
   }
 
+  return distinctCandidates;
+}
+
+/**
+ * Selects the candidate index maximizing worst-case gain across scenarios:
+ *   r* = argmax_r min_theta gainsByCandidate[r][theta]
+ * Returns `{ bestIndex: -1, worstCaseGain }` when no candidate yields strictly positive worst-case gain.
+ */
+export function selectMinimaxRobustCandidate(gainsByCandidate: number[][]): {
+  bestIndex: number;
+  worstCaseGain: number;
+} {
+  if (gainsByCandidate.length === 0) {
+    return { bestIndex: -1, worstCaseGain: 0 };
+  }
+
+  let bestIndex = -1;
+  let bestWorstCase = -Infinity;
+  let bestMeanGain = -Infinity;
+
+  for (let i = 0; i < gainsByCandidate.length; i++) {
+    const gains = gainsByCandidate[i];
+    if (!gains || gains.length === 0) continue;
+
+    let minGain = Infinity;
+    let sumGain = 0;
+    let valid = true;
+    for (let j = 0; j < gains.length; j++) {
+      const g = gains[j]!;
+      if (!Number.isFinite(g)) {
+        valid = false;
+        break;
+      }
+      if (g < minGain) minGain = g;
+      sumGain += g;
+    }
+    if (!valid) continue;
+
+    const meanGain = sumGain / gains.length;
+    if (
+      minGain > bestWorstCase + 1e-12 ||
+      (Math.abs(minGain - bestWorstCase) <= 1e-12 && meanGain > bestMeanGain + 1e-12)
+    ) {
+      bestWorstCase = minGain;
+      bestMeanGain = meanGain;
+      bestIndex = i;
+    }
+  }
+
+  if (bestIndex === -1 || !Number.isFinite(bestWorstCase)) {
+    return { bestIndex: -1, worstCaseGain: 0 };
+  }
+
+  if (bestWorstCase <= 0) {
+    return { bestIndex: -1, worstCaseGain: bestWorstCase };
+  }
+
+  return { bestIndex, worstCaseGain: bestWorstCase };
+}
+
+function roundPct(pct: number): number {
+  const rounded = Math.round(pct * 100) / 100;
+  if (pct > 0 && rounded === 0) {
+    return Number(pct.toPrecision(3));
+  }
+  return rounded;
+}
+
+/**
+ * Evaluates candidate high-point ridges on the real 3D DEM to find the single best placement
+ * for a portable Starlink Mini / mobile hotspot Ridge Relay node, maximizing RF line-of-sight
+ * weighted by where the active POA probability mass actually lives.
+ */
+export function optimizeRidgeRelayPlacement(params: {
+  terrain: TerrainGrid;
+  poaGrid: Float64Array;
+  existingTowers: CellTower[];
+  relayAntennaHeightMeters?: number;
+  candidateCount?: number;
+}): RelayOptimizationResult {
+  const { terrain, poaGrid, existingTowers } = params;
+  const relayHeight = params.relayAntennaHeightMeters ?? 3.5; // Tripod / vehicle roof Starlink Mini + directional Wi-Fi/LTE relay
+  const candidateCount = params.candidateCount ?? 12;
+
+  const baselineSignalGrid = computeCellShadowGrid(terrain, existingTowers);
+  const baselineCov = computePoaWeightedCoverage(poaGrid, baselineSignalGrid);
+  const distinctCandidates = selectReachableRidgeCandidates(terrain, candidateCount);
+
   let bestPoint: LocalPointMeters = distinctCandidates[0]?.pt ?? { eastMeters: 0, northMeters: 0 };
   let bestCov = baselineCov;
   let bestGrid = baselineSignalGrid;
 
   for (const cand of distinctCandidates) {
-    const combinedTowers = [
-      ...existingTowers,
+    const relayOnlyGrid = computeCellShadowGrid(terrain, [
       { position: cand.pt, antennaHeightMeters: relayHeight },
-    ];
-    const grid = computeCellShadowGrid(terrain, combinedTowers);
-    const cov = poaWeightedCoverage(grid);
+    ]);
+    const grid = new Float32Array(baselineSignalGrid.length);
+    for (let i = 0; i < grid.length; i++) {
+      grid[i] = Math.max(baselineSignalGrid[i] ?? 0, relayOnlyGrid[i] ?? 0);
+    }
+    const cov = computePoaWeightedCoverage(poaGrid, grid);
     if (cov > bestCov) {
       bestCov = cov;
       bestPoint = cand.pt;
@@ -123,6 +231,101 @@ export function optimizeRidgeRelayPlacement(params: {
     ),
     optimizedSignalGrid: bestGrid,
     baselineSignalGrid,
+  };
+}
+
+/**
+ * Minimax-robust multi-scenario Ridge Relay optimizer:
+ *   r* = argmax_r min_theta [Cov_theta(r) - Cov_theta(baseline)]
+ * Returns `status: "no_positive_gain"` whenever no candidate yields strictly positive
+ * worst-case POA-weighted RF coverage gain across all scenarios.
+ */
+export function optimizeRobustMinimaxRelay(params: {
+  terrain: TerrainGrid;
+  scenarioPoaGrids: Float64Array[];
+  existingTowers: CellTower[];
+  relayAntennaHeightMeters?: number;
+  candidateCount?: number;
+}): RobustMinimaxRelayResult {
+  const { terrain, scenarioPoaGrids, existingTowers } = params;
+  const relayHeight = params.relayAntennaHeightMeters ?? 3.5;
+  const candidateCount = params.candidateCount ?? 12;
+
+  if (scenarioPoaGrids.length === 0) {
+    return {
+      status: "no_positive_gain",
+      worstCaseGainPct: 0,
+      perScenarioBaselinePct: [],
+      perScenarioOptimizedPct: [],
+      perScenarioGainPct: [],
+    };
+  }
+
+  const baselineSignalGrid = computeCellShadowGrid(terrain, existingTowers);
+  const baselineCovs = scenarioPoaGrids.map((poa) =>
+    computePoaWeightedCoverage(poa, baselineSignalGrid)
+  );
+  const perScenarioBaselinePct = baselineCovs.map((c) => roundPct(c * 100));
+
+  const distinctCandidates = selectReachableRidgeCandidates(terrain, candidateCount);
+  const candidateGrids: Float32Array[] = [];
+  const candidateOptCovs: number[][] = [];
+  const gainsByCandidate: number[][] = [];
+
+  for (const cand of distinctCandidates) {
+    const relayOnlyGrid = computeCellShadowGrid(terrain, [
+      { position: cand.pt, antennaHeightMeters: relayHeight },
+    ]);
+    const combinedGrid = new Float32Array(baselineSignalGrid.length);
+    for (let i = 0; i < combinedGrid.length; i++) {
+      combinedGrid[i] = Math.max(baselineSignalGrid[i] ?? 0, relayOnlyGrid[i] ?? 0);
+    }
+
+    const optCovs = scenarioPoaGrids.map((poa) =>
+      computePoaWeightedCoverage(poa, combinedGrid)
+    );
+    const gainsPct = optCovs.map((optCov, idx) => (optCov - baselineCovs[idx]!) * 100);
+
+    candidateGrids.push(combinedGrid);
+    candidateOptCovs.push(optCovs);
+    gainsByCandidate.push(gainsPct);
+  }
+
+  const selection = selectMinimaxRobustCandidate(gainsByCandidate);
+  if (selection.bestIndex < 0 || selection.worstCaseGain <= 1e-9) {
+    return {
+      status: "no_positive_gain",
+      worstCaseGainPct: 0,
+      perScenarioBaselinePct,
+      perScenarioOptimizedPct: [...perScenarioBaselinePct],
+      perScenarioGainPct: scenarioPoaGrids.map(() => 0),
+    };
+  }
+
+  const bestCand = distinctCandidates[selection.bestIndex]!;
+  const bestGrid = candidateGrids[selection.bestIndex]!;
+  const bestOptCovs = candidateOptCovs[selection.bestIndex]!;
+
+  const perScenarioOptimizedPct = bestOptCovs.map((c) => roundPct(c * 100));
+  const perScenarioGainPct = bestOptCovs.map((c, idx) =>
+    roundPct((c - baselineCovs[idx]!) * 100)
+  );
+  const worstCaseGainPct = roundPct(selection.worstCaseGain);
+
+  return {
+    status: "recommended",
+    recommendedPoint: {
+      eastMeters: Math.round(bestCand.pt.eastMeters),
+      northMeters: Math.round(bestCand.pt.northMeters),
+    },
+    recommendedElevMeters: Math.round(
+      sampleElevationMeters(terrain, bestCand.pt.eastMeters, bestCand.pt.northMeters)
+    ),
+    worstCaseGainPct,
+    perScenarioBaselinePct,
+    perScenarioOptimizedPct,
+    perScenarioGainPct,
+    bestCandidateSignalGrid: bestGrid,
   };
 }
 
