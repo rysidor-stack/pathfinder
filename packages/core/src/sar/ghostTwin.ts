@@ -1,0 +1,510 @@
+import {
+  cellIndexToLocalCenter,
+  pointToCellIndex,
+  sampleElevationMeters,
+  toblerSpeedMps,
+} from "../terrain/terrarium.js";
+import type {
+  LocalPointMeters,
+  LostPersonBehaviorProfile,
+  TerrainGrid,
+  WeatherConditions,
+} from "../types.js";
+
+/**
+ * Deterministic Mulberry32 PRNG for reproducible 10,000-agent simulations and benchmarks.
+ */
+export function createSeededRng(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function gaussianNoise(rng: () => number): number {
+  const u1 = Math.max(1e-12, rng());
+  const u2 = rng();
+  return Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+}
+
+export interface ConservationAudit {
+  poaGridSum: number;
+  exitedProbability: number;
+  totalConditionalProbability: number;
+  cumulativePos: number;
+  maxDeviationFromOne: number;
+  isConserved: boolean;
+}
+
+export interface GhostTwinOptions {
+  terrain: TerrainGrid;
+  profile: LostPersonBehaviorProfile;
+  /** Initial Planning Point (IPP / Last Known Point) in local meters */
+  ipp: LocalPointMeters;
+  /** Optional witness-reported initial travel heading in degrees clockwise from North */
+  initialHeadingDeg?: number;
+  /** Initial heading spread in degrees (default 180 = omnidirectional) */
+  initialDispersionDeg?: number;
+  agentCount?: number;
+  seed?: number;
+}
+
+/**
+ * 10,000-agent terrain-constrained Lost-Person Digital Twin with exact Koopman Bayesian updates
+ * and mathematically enforced conservation of probability:
+ *   sum(poaGrid) + exitedProbability === 1.000000 (conditional on subject not yet found)
+ * while monotonically tracking cumulativePos in [0, 1].
+ */
+export class LostPersonDigitalTwin {
+  readonly terrain: TerrainGrid;
+  readonly profile: LostPersonBehaviorProfile;
+  readonly ipp: LocalPointMeters;
+  readonly agentCount: number;
+
+  private readonly rng: () => number;
+  private readonly east: Float32Array;
+  private readonly north: Float32Array;
+  private readonly headingRad: Float32Array;
+  private readonly weight: Float64Array;
+  private readonly sheltered: Uint8Array;
+  private readonly exited: Uint8Array;
+
+  /** Conditional posterior POA grid (sums with exitedProbability to 1.000000) */
+  readonly poaGrid: Float64Array;
+  private _exitedProbability = 0;
+  private _cumulativePos = 0;
+  private _elapsedMinutes = 0;
+
+  constructor(options: GhostTwinOptions) {
+    this.terrain = options.terrain;
+    this.profile = options.profile;
+    this.ipp = options.ipp;
+    this.agentCount = options.agentCount ?? 10_000;
+    this.rng = createSeededRng(options.seed ?? 20270101);
+
+    this.east = new Float32Array(this.agentCount);
+    this.north = new Float32Array(this.agentCount);
+    this.headingRad = new Float32Array(this.agentCount);
+    this.weight = new Float64Array(this.agentCount);
+    this.sheltered = new Uint8Array(this.agentCount);
+    this.exited = new Uint8Array(this.agentCount);
+
+    this.poaGrid = new Float64Array(this.terrain.cols * this.terrain.rows);
+
+    const hasHeading = typeof options.initialHeadingDeg === "number";
+    const baseHeadingMathRad = hasHeading
+      ? ((90 - (options.initialHeadingDeg ?? 0)) * Math.PI) / 180
+      : 0;
+    const dispRad = ((options.initialDispersionDeg ?? (hasHeading ? 55 : 180)) * Math.PI) / 180;
+
+    const w0 = 1 / this.agentCount;
+    for (let i = 0; i < this.agentCount; i++) {
+      // Slight 12m initial GPS uncertainty jitter around IPP
+      this.east[i] = this.ipp.eastMeters + gaussianNoise(this.rng) * 12;
+      this.north[i] = this.ipp.northMeters + gaussianNoise(this.rng) * 12;
+      this.headingRad[i] = hasHeading
+        ? baseHeadingMathRad + gaussianNoise(this.rng) * (dispRad * 0.5)
+        : this.rng() * Math.PI * 2;
+      this.weight[i] = w0;
+    }
+
+    this.rebuildAndNormalizePoa();
+  }
+
+  get elapsedMinutes(): number {
+    return this._elapsedMinutes;
+  }
+
+  get exitedProbability(): number {
+    return this._exitedProbability;
+  }
+
+  get cumulativePos(): number {
+    return this._cumulativePos;
+  }
+
+  /**
+   * Advances all 10,000 terrain-constrained ghost agents by `dtMinutes` (sub-stepped at <= 5 min
+   * so agents respect real terrain ridges, cliffs, trails, and creeks smoothly).
+   */
+  stepMinutes(dtMinutes: number, weather: WeatherConditions): void {
+    if (dtMinutes <= 0) return;
+    const maxSubStepMin = 5;
+    const subSteps = Math.max(1, Math.ceil(dtMinutes / maxSubStepMin));
+    const stepMin = dtMinutes / subSteps;
+    const stepSec = stepMin * 60;
+
+    const { terrain, profile } = this;
+    const maxSlopeTan = Math.tan((profile.maxSlopeDeg * Math.PI) / 180);
+    const minE = terrain.minEastMeters;
+    const maxE = minE + terrain.cols * terrain.cellSizeMeters;
+    const minN = terrain.minNorthMeters;
+    const maxN = minN + terrain.rows * terrain.cellSizeMeters;
+
+    // Fatigue & darkness slowdown factors
+    const darknessSpeedFactor = 0.45 + 0.55 * Math.max(0, Math.min(1, weather.daylightFraction));
+    const coldSlowdown = weather.tempC < 2 ? 0.78 : weather.tempC < 8 ? 0.9 : 1.0;
+
+    for (let s = 0; s < subSteps; s++) {
+      this._elapsedMinutes += stepMin;
+      const fatigueFactor = Math.max(0.35, Math.exp(-this._elapsedMinutes / 420));
+      const shelterHazard =
+        weather.daylightFraction < 0.2
+          ? (profile.darknessShelterProbability * (1 - weather.daylightFraction) * stepMin) / 60
+          : 0.002 * stepMin;
+
+      for (let i = 0; i < this.agentCount; i++) {
+        if (this.exited[i] === 1 || this.sheltered[i] === 1) continue;
+        if ((this.weight[i] ?? 0) <= 0) continue;
+
+        if (this.rng() < shelterHazard) {
+          this.sheltered[i] = 1;
+          continue;
+        }
+
+        const curE = this.east[i] ?? 0;
+        const curN = this.north[i] ?? 0;
+        const cell = pointToCellIndex(terrain, curE, curN);
+        const idx = cell.index;
+
+        let dirX = Math.cos(this.headingRad[i] ?? 0);
+        let dirY = Math.sin(this.headingRad[i] ?? 0);
+
+        // Downhill / drainage gravity pull from real DEM gradient
+        const downX = terrain.downhillEast[idx] ?? 0;
+        const downY = terrain.downhillNorth[idx] ?? 0;
+        const slopeMag = terrain.slopeTan[idx] ?? 0;
+
+        // Steer along linear features (trails / creeks) by sampling local trail/creek gradient
+        let linearX = 0;
+        let linearY = 0;
+        if (profile.linearFeatureAffinity > 0.05) {
+          const probe = terrain.cellSizeMeters;
+          const idxE = pointToCellIndex(terrain, curE + probe, curN).index;
+          const idxW = pointToCellIndex(terrain, curE - probe, curN).index;
+          const idxN = pointToCellIndex(terrain, curE, curN + probe).index;
+          const idxS = pointToCellIndex(terrain, curE, curN - probe).index;
+
+          const feat = (k: number) =>
+            Math.max(terrain.trailFactor[k] ?? 0, (terrain.creekNoiseFactor[k] ?? 0) * 0.75);
+          linearX = feat(idxE) - feat(idxW);
+          linearY = feat(idxN) - feat(idxS);
+          const lMag = Math.hypot(linearX, linearY);
+          if (lMag > 1e-4) {
+            linearX /= lMag;
+            linearY /= lMag;
+          }
+        }
+
+        // Blend persistence + downhill bias + linear-feature pull + exploration noise
+        const persist = profile.directionalPersistence;
+        const downWeight = profile.downhillBias * Math.min(1, slopeMag * 2.5);
+        const linWeight = profile.linearFeatureAffinity * 0.55;
+        const noiseScale = (1 - persist) * 1.1 + 0.18;
+
+        let nextX =
+          dirX * (0.4 + 0.9 * persist) +
+          downX * downWeight +
+          linearX * linWeight +
+          gaussianNoise(this.rng) * noiseScale;
+        let nextY =
+          dirY * (0.4 + 0.9 * persist) +
+          downY * downWeight +
+          linearY * linWeight +
+          gaussianNoise(this.rng) * noiseScale;
+
+        const norm = Math.hypot(nextX, nextY);
+        if (norm > 1e-6) {
+          nextX /= norm;
+          nextY /= norm;
+        } else {
+          nextX = dirX;
+          nextY = dirY;
+        }
+
+        // Compute signed directional slope along intended travel vector for Tobler's hiking speed
+        const probeDist = Math.min(40, terrain.cellSizeMeters);
+        const zNow = sampleElevationMeters(terrain, curE, curN);
+        const zAhead = sampleElevationMeters(
+          terrain,
+          curE + nextX * probeDist,
+          curN + nextY * probeDist
+        );
+        const signedSlopeTan = (zAhead - zNow) / probeDist;
+
+        // Hard cliff / steep scree barrier reflection
+        if (Math.abs(signedSlopeTan) > maxSlopeTan) {
+          // Turn perpendicular along contour or downhill away from cliff
+          const turnSign = this.rng() < 0.5 ? 1 : -1;
+          const contourX = -nextY * turnSign;
+          const contourY = nextX * turnSign;
+          nextX = contourX * 0.7 + downX * 0.3;
+          nextY = contourY * 0.7 + downY * 0.3;
+          const cNorm = Math.hypot(nextX, nextY) || 1;
+          nextX /= cNorm;
+          nextY /= cNorm;
+        }
+
+        const baseSpeedMps =
+          toblerSpeedMps(signedSlopeTan) *
+          profile.speedMultiplier *
+          darknessSpeedFactor *
+          coldSlowdown *
+          fatigueFactor;
+
+        // Slight individual mobility variance across population
+        const stepDist = Math.max(0, baseSpeedMps * stepSec * (0.85 + 0.3 * this.rng()));
+        const candE = curE + nextX * stepDist;
+        const candN = curN + nextY * stepDist;
+
+        this.headingRad[i] = Math.atan2(nextY, nextX);
+        this.east[i] = candE;
+        this.north[i] = candN;
+
+        if (candE < minE || candE >= maxE || candN < minN || candN >= maxN) {
+          this.exited[i] = 1;
+        }
+      }
+    }
+
+    this.rebuildAndNormalizePoa();
+  }
+
+  /**
+   * Applies Koopman's negative-search Bayesian erasure along a searcher's movement path:
+   *   C = (pathLengthInCell * effectiveSweepWidthMeters) / cellArea
+   *   POD = 1 - exp(-C)
+   * Updates cumulativePos monotonically and re-normalizes remaining conditional POA so
+   * sum(poaGrid) + exitedProbability === 1.000000.
+   *
+   * Returns incremental Probability of Success (deltaPos) achieved by this segment.
+   */
+  applyKoopmanSearchSegment(params: {
+    from: LocalPointMeters;
+    to: LocalPointMeters;
+    effectiveSweepWidthMeters: number;
+    /** Optional max POD cap per single pass (default 0.92 realistic field cap) */
+    maxPassPod?: number;
+  }): { deltaPos: number; cellsSwept: number } {
+    const { from, to, effectiveSweepWidthMeters } = params;
+    const maxPassPod = params.maxPassPod ?? 0.92;
+    if (effectiveSweepWidthMeters <= 0.1) {
+      return { deltaPos: 0, cellsSwept: 0 };
+    }
+
+    const dx = to.eastMeters - from.eastMeters;
+    const dy = to.northMeters - from.northMeters;
+    const segLen = Math.hypot(dx, dy);
+    const cellArea = this.terrain.cellSizeMeters * this.terrain.cellSizeMeters;
+
+    // Accumulate effective swept coverage per cell (even a stationary callout covers a local disc!)
+    const cellCoverage = new Map<number, number>();
+    const halfWidth = effectiveSweepWidthMeters * 0.5;
+    const sampleStep = Math.max(10, this.terrain.cellSizeMeters * 0.4);
+    const steps = Math.max(1, Math.ceil(segLen / sampleStep));
+    const stepLen = segLen / steps;
+
+    // Radius in cells influenced by searcher's sweep width
+    const swathCellRadius = Math.max(0, Math.ceil(halfWidth / this.terrain.cellSizeMeters));
+
+    for (let s = 0; s <= steps; s++) {
+      const t = steps === 0 ? 0 : s / steps;
+      const px = from.eastMeters + dx * t;
+      const py = from.northMeters + dy * t;
+      const centerCell = pointToCellIndex(this.terrain, px, py);
+      if (!centerCell.inBounds) continue;
+
+      for (let dr = -swathCellRadius; dr <= swathCellRadius; dr++) {
+        for (let dc = -swathCellRadius; dc <= swathCellRadius; dc++) {
+          const r = centerCell.row + dr;
+          const c = centerCell.col + dc;
+          if (r < 0 || r >= this.terrain.rows || c < 0 || c >= this.terrain.cols) continue;
+          const idx = r * this.terrain.cols + c;
+          const cCenter = cellIndexToLocalCenter(this.terrain, idx);
+          const dist = Math.hypot(cCenter.eastMeters - px, cCenter.northMeters - py);
+          if (dist > halfWidth + this.terrain.cellSizeMeters * 0.5) continue;
+
+          // Smooth lateral range falloff (strongest on track centerline, tapering at halfWidth)
+          const lateralWeight = Math.exp(-((dist / Math.max(10, halfWidth)) ** 2));
+          const incrementalZ =
+            segLen < 1
+              ? Math.PI * halfWidth * halfWidth * 0.35 * lateralWeight
+              : stepLen * effectiveSweepWidthMeters * lateralWeight;
+          const prev = cellCoverage.get(idx) ?? 0;
+          cellCoverage.set(idx, prev + incrementalZ / cellArea);
+        }
+      }
+    }
+
+    if (cellCoverage.size === 0) {
+      return { deltaPos: 0, cellsSwept: 0 };
+    }
+
+    // Convert coverage -> Koopman POD per swept cell
+    const cellPod = new Map<number, number>();
+    for (const [idx, cov] of cellCoverage.entries()) {
+      const pod = Math.min(maxPassPod, 1 - Math.exp(-cov));
+      if (pod > 1e-6) cellPod.set(idx, pod);
+    }
+
+    // Apply Bayesian negative-search update to every particle inside swept cells
+    let conditionalFindProb = 0;
+    for (let i = 0; i < this.agentCount; i++) {
+      if (this.exited[i] === 1) continue;
+      const w = this.weight[i] ?? 0;
+      if (w <= 0) continue;
+      const cell = pointToCellIndex(this.terrain, this.east[i] ?? 0, this.north[i] ?? 0);
+      if (!cell.inBounds) continue;
+      const pod = cellPod.get(cell.index);
+      if (pod !== undefined) {
+        conditionalFindProb += w * pod;
+        this.weight[i] = w * (1 - pod);
+      }
+    }
+
+    // Joint incremental POS = P(not found yet) * P(found on this pass | not found yet)
+    const remainingUnfound = Math.max(0, 1 - this._cumulativePos);
+    const deltaPos = remainingUnfound * conditionalFindProb;
+    this._cumulativePos = Math.min(1, this._cumulativePos + deltaPos);
+
+    this.rebuildAndNormalizePoa();
+    return { deltaPos, cellsSwept: cellPod.size };
+  }
+
+  /**
+   * Re-weights particles using a multiplicative Bayesian likelihood function
+   * (used by both Distributed Acoustic TDOA Triangulation and the Calibrated Clue Firewall).
+   * Returns exact Total Variation Shift in [0, 1].
+   */
+  applyLikelihoodField(
+    likelihoodFn: (eastMeters: number, northMeters: number, headingRad: number) => number,
+    exitedLikelihood = 1.0
+  ): { totalVariationShift: number } {
+    const prevPoa = new Float64Array(this.poaGrid);
+    const prevExited = this._exitedProbability;
+
+    for (let i = 0; i < this.agentCount; i++) {
+      const w = this.weight[i] ?? 0;
+      if (w <= 0) continue;
+      if (this.exited[i] === 1) {
+        this.weight[i] = w * Math.max(1e-9, exitedLikelihood);
+      } else {
+        const lr = likelihoodFn(
+          this.east[i] ?? 0,
+          this.north[i] ?? 0,
+          this.headingRad[i] ?? 0
+        );
+        this.weight[i] = w * Math.max(1e-9, lr);
+      }
+    }
+
+    this.rebuildAndNormalizePoa();
+
+    let l1 = Math.abs(this._exitedProbability - prevExited);
+    for (let k = 0; k < this.poaGrid.length; k++) {
+      l1 += Math.abs((this.poaGrid[k] ?? 0) - (prevPoa[k] ?? 0));
+    }
+    return { totalVariationShift: 0.5 * l1 };
+  }
+
+  /**
+   * Returns top N highest-probability grid cells for tactical targeting & HQ map rendering.
+   */
+  getHotspots(limit = 5): Array<{ cellIndex: number; point: LocalPointMeters; poa: number }> {
+    const entries: Array<{ cellIndex: number; poa: number }> = [];
+    for (let i = 0; i < this.poaGrid.length; i++) {
+      const p = this.poaGrid[i] ?? 0;
+      if (p > 0) entries.push({ cellIndex: i, poa: p });
+    }
+    entries.sort((a, b) => b.poa - a.poa);
+    return entries.slice(0, limit).map((e) => ({
+      cellIndex: e.cellIndex,
+      point: cellIndexToLocalCenter(this.terrain, e.cellIndex),
+      poa: e.poa,
+    }));
+  }
+
+  /**
+   * Returns a sub-sampled set of particle coordinates for real-time 3D rendering.
+   */
+  sampleParticles(maxCount = 1000): Array<{ eastMeters: number; northMeters: number; weight: number }> {
+    const step = Math.max(1, Math.floor(this.agentCount / maxCount));
+    const out: Array<{ eastMeters: number; northMeters: number; weight: number }> = [];
+    for (let i = 0; i < this.agentCount; i += step) {
+      if (this.exited[i] === 1) continue;
+      out.push({
+        eastMeters: this.east[i] ?? 0,
+        northMeters: this.north[i] ?? 0,
+        weight: this.weight[i] ?? 0,
+      });
+    }
+    return out;
+  }
+
+  /**
+   * Audits exact conservation of probability:
+   *   sum(poaGrid) + exitedProbability === 1.000000 +/- 1e-6
+   */
+  auditConservation(tolerance = 1e-9): ConservationAudit {
+    let poaGridSum = 0;
+    for (let i = 0; i < this.poaGrid.length; i++) {
+      poaGridSum += this.poaGrid[i] ?? 0;
+    }
+    const totalConditionalProbability = poaGridSum + this._exitedProbability;
+    const maxDeviationFromOne = Math.abs(totalConditionalProbability - 1);
+    return {
+      poaGridSum,
+      exitedProbability: this._exitedProbability,
+      totalConditionalProbability,
+      cumulativePos: this._cumulativePos,
+      maxDeviationFromOne,
+      isConserved:
+        maxDeviationFromOne <= tolerance &&
+        this._cumulativePos >= 0 &&
+        this._cumulativePos <= 1 + 1e-9,
+    };
+  }
+
+  /**
+   * Re-projects particle weights onto poaGrid and enforces exact sum == 1.0 conservation.
+   * Exposed via optional mutant flag ONLY for positive-control verification testing.
+   */
+  rebuildAndNormalizePoa(skipNormalizationForMutant = false): void {
+    let totalWeight = 0;
+    for (let i = 0; i < this.agentCount; i++) {
+      totalWeight += this.weight[i] ?? 0;
+    }
+
+    if (totalWeight <= 0) {
+      // Degenerate zero-mass guard: recover uniform distribution rather than NaN
+      const u = 1 / this.agentCount;
+      this.weight.fill(u);
+      totalWeight = 1;
+    }
+
+    const invTotal = skipNormalizationForMutant ? 1 : 1 / totalWeight;
+    this.poaGrid.fill(0);
+    let exitedSum = 0;
+
+    for (let i = 0; i < this.agentCount; i++) {
+      const normW = (this.weight[i] ?? 0) * invTotal;
+      this.weight[i] = normW;
+      if (this.exited[i] === 1) {
+        exitedSum += normW;
+      } else {
+        const cell = pointToCellIndex(this.terrain, this.east[i] ?? 0, this.north[i] ?? 0);
+        if (cell.inBounds) {
+          this.poaGrid[cell.index] = (this.poaGrid[cell.index] ?? 0) + normW;
+        } else {
+          this.exited[i] = 1;
+          exitedSum += normW;
+        }
+      }
+    }
+
+    this._exitedProbability = exitedSum;
+  }
+}
