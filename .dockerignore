@@ -1,0 +1,12 @@
+.env
+.env.*
+!.env.example
+.git
+.gitignore
+node_modules
+**/node_modules
+**/dist
+.terrain-cache
+*.log
+.DS_Store
+Thumbs.db
