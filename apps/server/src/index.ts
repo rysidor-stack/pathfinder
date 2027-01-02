@@ -27,6 +27,36 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
+// Auto-load local .env for local dev without overriding explicit shell / Cloud Run env vars.
+function loadLocalDotEnv(): void {
+  const candidates = [
+    path.resolve(process.cwd(), ".env"),
+    path.resolve(__dirname, "../../../.env"),
+  ];
+  for (const envPath of candidates) {
+    if (!fs.existsSync(envPath)) continue;
+    const raw = fs.readFileSync(envPath, "utf8");
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      const eqIdx = trimmed.indexOf("=");
+      if (eqIdx <= 0) continue;
+      const key = trimmed.slice(0, eqIdx).trim();
+      if (!/^[A-Z0-9_]+$/i.test(key) || process.env[key]) continue;
+      let val = trimmed.slice(eqIdx + 1).trim();
+      if (
+        (val.startsWith('"') && val.endsWith('"')) ||
+        (val.startsWith("'") && val.endsWith("'"))
+      ) {
+        val = val.slice(1, -1);
+      }
+      if (val) process.env[key] = val;
+    }
+    break;
+  }
+}
+loadLocalDotEnv();
+
 const PORT = Number(process.env.PORT ?? 4280);
 const app = express();
 app.set("trust proxy", 1);
