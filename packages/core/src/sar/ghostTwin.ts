@@ -1,3 +1,4 @@
+import { pointInPolygon } from "../aerial/droneSweep.js";
 import {
   cellIndexToLocalCenter,
   pointToCellIndex,
@@ -5,6 +6,7 @@ import {
   toblerSpeedMps,
 } from "../terrain/terrarium.js";
 import type {
+  DroneFootprintPolygon,
   LocalPointMeters,
   LostPersonBehaviorProfile,
   TerrainGrid,
@@ -397,6 +399,111 @@ export class LostPersonDigitalTwin {
 
     this.rebuildAndNormalizePoa();
     return { deltaPos, cellsSwept: cellPod.size, sweptAreaMeters2 };
+  }
+
+  /**
+   * Applies canopy-weighted negative-search Bayesian erasure over a projected drone camera
+   * footprint polygon:
+   *   cellPod = clamp(footprint.effectiveAerialPod * (1 - 0.75 * cellCanopy), 0.02, 0.78)
+   * Updates cumulativePos monotonically and re-normalizes so
+   *   sum(poaGrid) + exitedProbability === 1.000000 +/- 1e-9.
+   */
+  applyAerialFootprintErasure(
+    footprint: DroneFootprintPolygon
+  ): { deltaPos: number; cellsSwept: number } {
+    if (
+      !footprint ||
+      footprint.corners.length < 3 ||
+      !Number.isFinite(footprint.effectiveAerialPod) ||
+      footprint.effectiveAerialPod <= 0
+    ) {
+      return { deltaPos: 0, cellsSwept: 0 };
+    }
+
+    let minE = Infinity;
+    let maxE = -Infinity;
+    let minN = Infinity;
+    let maxN = -Infinity;
+    for (const c of footprint.corners) {
+      if (c.eastMeters < minE) minE = c.eastMeters;
+      if (c.eastMeters > maxE) maxE = c.eastMeters;
+      if (c.northMeters < minN) minN = c.northMeters;
+      if (c.northMeters > maxN) maxN = c.northMeters;
+    }
+
+    const minCol = Math.max(
+      0,
+      Math.floor((minE - this.terrain.minEastMeters) / this.terrain.cellSizeMeters)
+    );
+    const maxCol = Math.min(
+      this.terrain.cols - 1,
+      Math.floor((maxE - this.terrain.minEastMeters) / this.terrain.cellSizeMeters)
+    );
+    const minRow = Math.max(
+      0,
+      Math.floor((minN - this.terrain.minNorthMeters) / this.terrain.cellSizeMeters)
+    );
+    const maxRow = Math.min(
+      this.terrain.rows - 1,
+      Math.floor((maxN - this.terrain.minNorthMeters) / this.terrain.cellSizeMeters)
+    );
+
+    const cellPod = new Map<number, number>();
+    const computeCellPod = (idx: number): number => {
+      const rawCanopy = this.terrain.canopyDensity[idx] ?? 0.5;
+      const cellCanopy = Math.max(0, Math.min(1, Number.isFinite(rawCanopy) ? rawCanopy : 0.5));
+      return Math.max(
+        0.02,
+        Math.min(0.78, footprint.effectiveAerialPod * (1 - 0.75 * cellCanopy))
+      );
+    };
+
+    for (let r = minRow; r <= maxRow; r++) {
+      for (let c = minCol; c <= maxCol; c++) {
+        const idx = r * this.terrain.cols + c;
+        const pt = cellIndexToLocalCenter(this.terrain, idx);
+        if (pointInPolygon(pt, footprint.corners)) {
+          cellPod.set(idx, computeCellPod(idx));
+        }
+      }
+    }
+
+    // Sub-cell footprint fallback: if footprint lies inside one in-bounds cell without hitting its center
+    if (cellPod.size === 0) {
+      const centerCell = pointToCellIndex(
+        this.terrain,
+        footprint.center.eastMeters,
+        footprint.center.northMeters
+      );
+      if (centerCell.inBounds) {
+        cellPod.set(centerCell.index, computeCellPod(centerCell.index));
+      }
+    }
+
+    if (cellPod.size === 0) {
+      return { deltaPos: 0, cellsSwept: 0 };
+    }
+
+    let conditionalFindProb = 0;
+    for (let i = 0; i < this.agentCount; i++) {
+      if (this.exited[i] === 1) continue;
+      const w = this.weight[i] ?? 0;
+      if (w <= 0) continue;
+      const cell = pointToCellIndex(this.terrain, this.east[i] ?? 0, this.north[i] ?? 0);
+      if (!cell.inBounds) continue;
+      const pod = cellPod.get(cell.index);
+      if (pod !== undefined) {
+        conditionalFindProb += w * pod;
+        this.weight[i] = w * (1 - pod);
+      }
+    }
+
+    const remainingUnfound = Math.max(0, 1 - this._cumulativePos);
+    const deltaPos = remainingUnfound * conditionalFindProb;
+    this._cumulativePos = Math.min(1, this._cumulativePos + deltaPos);
+
+    this.rebuildAndNormalizePoa();
+    return { deltaPos, cellsSwept: cellPod.size };
   }
 
   /**

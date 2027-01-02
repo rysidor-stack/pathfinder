@@ -6,9 +6,9 @@ import {
   ChevronUp,
   Compass,
   Copy,
-  Eye,
   FileAudio,
   GitBranch,
+  Globe,
   Layers,
   Mic,
   Pause,
@@ -16,6 +16,7 @@ import {
   Radio,
   RotateCcw,
   Satellite,
+  Search,
   ShieldAlert,
   ShieldCheck,
   Smartphone,
@@ -32,11 +33,13 @@ import type {
   CounterfactualBranchOutcome,
   GeminiRuntimeReceipt,
   LocalPointMeters,
+  RelayHardwareProfileId,
   TdoaSolution,
 } from "@pathfinder/core";
 import { countGsm7Septets, encodeOfflinePacketV2 } from "@pathfinder/core/packet";
 import { Terrain3DCanvas, type CounterfactualDiffOverlay } from "./Terrain3DCanvas.js";
 import { LiveCopilotButton } from "./LiveCopilotButton.js";
+import { DroneVideoSweeper } from "./DroneVideoSweeper.js";
 import type { MissionState, PresetSummary, SarBenchmarkReport, ServerStatus } from "../types.js";
 
 interface HqCommandViewProps {
@@ -99,89 +102,122 @@ function formatReceiptSummary(r: GeminiRuntimeReceipt): string {
   return `${r.modelUsed} · ${r.latencyMs}ms · local`;
 }
 
-/**
- * Generates an explicitly labeled synthetic canyon overhead JPEG frame with a high-contrast
- * vermilion canopy spot so judges can test the full aerial vision + decision-2 pipeline honestly
- * without any fabricated canned coordinates.
- */
-function generateDemoCanyonFrameDataUrl(): string {
-  const canvas = document.createElement("canvas");
-  canvas.width = 640;
-  canvas.height = 400;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return "";
+interface GeocodeResultItem {
+  id: string;
+  name: string;
+  subtitle?: string;
+  latDeg: number;
+  lonDeg: number;
+  elevationMeters?: number;
+}
 
-  // Base dark oak-canyon topographic terrain gradient
-  const grad = ctx.createLinearGradient(0, 0, 640, 400);
-  grad.addColorStop(0, "#1d2c26");
-  grad.addColorStop(0.45, "#2b3b30");
-  grad.addColorStop(0.75, "#3a4536");
-  grad.addColorStop(1, "#1a2520");
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, 640, 400);
+const RELAY_HARDWARE_OPTIONS: Array<{
+  id: RelayHardwareProfileId;
+  title: string;
+  rangeLabel: string;
+  fullLabel: string;
+  maxRangeMeters: number;
+}> = [
+  {
+    id: "starlink_wifi",
+    title: "Starlink Wi-Fi",
+    rangeLabel: "45m",
+    fullLabel: "Starlink Mini (Built-In Wi-Fi Only)",
+    maxRangeMeters: 45,
+  },
+  {
+    id: "starlink_outdoor_ap",
+    title: "Outdoor AP",
+    rangeLabel: "500m",
+    fullLabel: "Starlink Mini + Outdoor Sector AP",
+    maxRangeMeters: 500,
+  },
+  {
+    id: "starlink_lora_vhf",
+    title: "LoRa / VHF",
+    rangeLabel: "4 km",
+    fullLabel: "Starlink Mini + LoRa / VHF Gateway",
+    maxRangeMeters: 4000,
+  },
+];
 
-  // Canyon shadow slope & rocky scree bands
-  ctx.fillStyle = "rgba(15, 22, 24, 0.45)";
-  ctx.beginPath();
-  ctx.moveTo(0, 0);
-  ctx.lineTo(310, 0);
-  ctx.lineTo(220, 400);
-  ctx.lineTo(0, 400);
-  ctx.closePath();
-  ctx.fill();
-
-  // Winding mountain creek drainage ribbon
-  ctx.strokeStyle = "rgba(72, 134, 168, 0.72)";
-  ctx.lineWidth = 14;
-  ctx.lineCap = "round";
-  ctx.beginPath();
-  ctx.moveTo(150, 0);
-  ctx.bezierCurveTo(210, 120, 290, 220, 255, 400);
-  ctx.stroke();
-
-  ctx.strokeStyle = "rgba(147, 211, 245, 0.4)";
-  ctx.lineWidth = 4;
-  ctx.beginPath();
-  ctx.moveTo(150, 0);
-  ctx.bezierCurveTo(210, 120, 290, 220, 255, 400);
-  ctx.stroke();
-
-  // Deterministic pine/oak canopy clusters
-  for (let i = 0; i < 140; i++) {
-    const px = ((i * 97 + 41) % 620) + 10;
-    const py = ((i * 61 + 29) % 380) + 10;
-    const rad = 8 + (i % 13);
-    const shade = 26 + (i % 24);
-    ctx.fillStyle = `rgba(${shade}, ${shade + 22}, ${shade + 8}, 0.85)`;
-    ctx.beginPath();
-    ctx.arc(px, py, rad, 0, Math.PI * 2);
-    ctx.fill();
+function parseDirectLatLon(raw: string): { latDeg: number; lonDeg: number } | null {
+  const match = /^\s*([-+]?\d+(?:\.\d+)?)\s*[,;\s]\s*([-+]?\d+(?:\.\d+)?)\s*$/.exec(raw.trim());
+  if (!match) return null;
+  const latDeg = Number(match[1]);
+  const lonDeg = Number(match[2]);
+  if (
+    !Number.isFinite(latDeg) ||
+    !Number.isFinite(lonDeg) ||
+    latDeg < -90 ||
+    latDeg > 90 ||
+    lonDeg < -180 ||
+    lonDeg > 180
+  ) {
+    return null;
   }
+  return { latDeg, lonDeg };
+}
 
-  // Sunlit boulder clearing around the target anomaly
-  ctx.fillStyle = "rgba(142, 138, 124, 0.52)";
-  ctx.beginPath();
-  ctx.ellipse(396, 176, 36, 24, -0.3, 0, Math.PI * 2);
-  ctx.fill();
+function normalizeGeocodeResults(payload: unknown): GeocodeResultItem[] {
+  const rawList: unknown[] = Array.isArray(payload)
+    ? payload
+    : payload && typeof payload === "object"
+      ? Array.isArray((payload as { results?: unknown }).results)
+        ? ((payload as { results: unknown[] }).results)
+        : Array.isArray((payload as { items?: unknown }).items)
+          ? ((payload as { items: unknown[] }).items)
+          : []
+      : [];
 
-  // High-contrast vermilion-orange pack/fleece canopy spot near (0.62, 0.44)
-  ctx.fillStyle = "#ff5722";
-  ctx.beginPath();
-  ctx.ellipse(397, 176, 11, 7, 0.35, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = "#ff8a65";
-  ctx.beginPath();
-  ctx.arc(394, 174, 3.5, 0, Math.PI * 2);
-  ctx.fill();
+  const normalized: GeocodeResultItem[] = [];
+  for (let i = 0; i < rawList.length; i++) {
+    const entry = rawList[i];
+    if (!entry || typeof entry !== "object") continue;
+    const obj = entry as Record<string, unknown>;
+    const latRaw = obj.latDeg ?? obj.lat ?? obj.latitude;
+    const lonRaw = obj.lonDeg ?? obj.lon ?? obj.lng ?? obj.longitude;
+    const latDeg = typeof latRaw === "number" ? latRaw : Number(latRaw);
+    const lonDeg = typeof lonRaw === "number" ? lonRaw : Number(lonRaw);
+    if (
+      !Number.isFinite(latDeg) ||
+      !Number.isFinite(lonDeg) ||
+      latDeg < -90 ||
+      latDeg > 90 ||
+      lonDeg < -180 ||
+      lonDeg > 180
+    ) {
+      continue;
+    }
 
-  // Honest synthetic frame watermark banner
-  ctx.fillStyle = "rgba(9, 14, 19, 0.82)";
-  ctx.fillRect(10, 366, 306, 24);
-  ctx.fillStyle = "#f2ece1";
-  ctx.font = "bold 11px monospace";
-  ctx.fillText("SYNTHETIC DEMO CANYON FRAME · TEST ONLY", 18, 382);
+    const nameCandidate = obj.name ?? obj.displayName ?? obj.display_name ?? obj.label;
+    const name =
+      typeof nameCandidate === "string" && nameCandidate.trim().length > 0
+        ? nameCandidate.trim()
+        : `Location (${latDeg.toFixed(4)}, ${lonDeg.toFixed(4)})`;
 
-  return canvas.toDataURL("image/jpeg", 0.88);
+    const subtitleParts: string[] = [];
+    if (typeof obj.subtitle === "string" && obj.subtitle.trim()) {
+      subtitleParts.push(obj.subtitle.trim());
+    } else if (typeof obj.region === "string" && obj.region.trim()) {
+      subtitleParts.push(obj.region.trim());
+    } else {
+      if (typeof obj.admin1 === "string" && obj.admin1.trim()) subtitleParts.push(obj.admin1.trim());
+      if (typeof obj.country === "string" && obj.country.trim()) subtitleParts.push(obj.country.trim());
+    }
+
+    const elevRaw = obj.elevationMeters ?? obj.elevation;
+    const elevNum = typeof elevRaw === "number" ? elevRaw : Number(elevRaw);
+    normalized.push({
+      id: typeof obj.id === "string" || typeof obj.id === "number" ? String(obj.id) : `geo-${i}-${latDeg}-${lonDeg}`,
+      name,
+      subtitle: subtitleParts.length > 0 ? subtitleParts.join(", ") : undefined,
+      latDeg,
+      lonDeg,
+      elevationMeters: Number.isFinite(elevNum) ? elevNum : undefined,
+    });
+  }
+  return normalized;
 }
 
 export const HqCommandView: React.FC<HqCommandViewProps> = ({
@@ -202,6 +238,14 @@ export const HqCommandView: React.FC<HqCommandViewProps> = ({
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [toast, setToast] = useState<{ text: string; tone: "info" | "success" | "warning" } | null>(null);
 
+  // Search Any Location on Earth + Live Weather state
+  const [locationPopoverOpen, setLocationPopoverOpen] = useState(false);
+  const [locationQuery, setLocationQuery] = useState("");
+  const [useLiveWeather, setUseLiveWeather] = useState(true);
+  const [geocodeResults, setGeocodeResults] = useState<GeocodeResultItem[]>([]);
+  const [geocodeError, setGeocodeError] = useState<string | null>(null);
+  const [hasSearchedLocation, setHasSearchedLocation] = useState(false);
+
   // Interview & Intake inputs
   const [witnessText, setWitnessText] = useState(mission.subjectBrief);
   const [intakeConfirmationNote, setIntakeConfirmationNote] = useState<string | null>(null);
@@ -210,20 +254,17 @@ export const HqCommandView: React.FC<HqCommandViewProps> = ({
   const [creekMicDb, setCreekMicDb] = useState<number>(64);
   const [lastDrill, setLastDrill] = useState<BlindDrillSummary | null>(null);
 
-  // Evidence Firewall & Aerial Frame state
+  // Evidence Firewall state
   const [customClueText, setCustomClueText] = useState("");
   const [customClueEast, setCustomClueEast] = useState("0");
   const [customClueNorth, setCustomClueNorth] = useState("-120");
   const [customClueDot, setCustomClueDot] = useState("");
   const [clueImageB64, setClueImageB64] = useState<string | undefined>(undefined);
   const [clueImageMimeType, setClueImageMimeType] = useState<string | undefined>(undefined);
-  const [aerialImageB64, setAerialImageB64] = useState<string | undefined>(undefined);
-  const [aerialImageMimeType, setAerialImageMimeType] = useState<string | undefined>(undefined);
-  const [aerialFrameLabel, setAerialFrameLabel] = useState<string | null>(null);
-  const [lastAerialReceipt, setLastAerialReceipt] = useState<GeminiRuntimeReceipt | null>(null);
   const [expandedReceiptId, setExpandedReceiptId] = useState<string | null>(null);
 
-  // Comms / Offline PF2 / QR state
+  // Comms / Hardware-Honest Relay / Offline PF2 / QR state
+  const [relayHardware, setRelayHardware] = useState<RelayHardwareProfileId>("starlink_lora_vhf");
   const [satPacketInput, setSatPacketInput] = useState("");
   const [duplicateNotice, setDuplicateNotice] = useState<string | null>(null);
   const [qrData, setQrData] = useState<{ fieldUrl: string; svg: string } | null>(null);
@@ -234,7 +275,8 @@ export const HqCommandView: React.FC<HqCommandViewProps> = ({
   const [lastLocalReceipt, setLastLocalReceipt] = useState<GeminiRuntimeReceipt | null>(null);
 
   const clueFileInputRef = useRef<HTMLInputElement | null>(null);
-  const aerialFileInputRef = useRef<HTMLInputElement | null>(null);
+  const locationPopoverRef = useRef<HTMLDivElement | null>(null);
+  const locationSearchInputRef = useRef<HTMLInputElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
   const isGeminiConfigured = Boolean(status?.geminiConfigured);
@@ -317,6 +359,30 @@ export const HqCommandView: React.FC<HqCommandViewProps> = ({
     setWitnessText(mission.subjectBrief);
   }, [mission.id, mission.presetId, mission.subjectBrief]);
 
+  useEffect(() => {
+    if (!locationPopoverOpen) return;
+    const focusTimer = window.setTimeout(() => {
+      locationSearchInputRef.current?.focus();
+    }, 20);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setLocationPopoverOpen(false);
+    };
+    const onMouseDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+      if (locationPopoverRef.current?.contains(target)) return;
+      if (target.closest(".any-place-btn")) return;
+      setLocationPopoverOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("mousedown", onMouseDown);
+    return () => {
+      window.clearTimeout(focusTimer);
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("mousedown", onMouseDown);
+    };
+  }, [locationPopoverOpen]);
+
   // Pre-fetch QR pairing code (pointing to /field?mission=<isolated-id>) and matched benchmark
   useEffect(() => {
     fetch(`/api/missions/${encodeURIComponent(mission.id)}/qr`)
@@ -366,6 +432,7 @@ export const HqCommandView: React.FC<HqCommandViewProps> = ({
     setComparedQuestionId(null);
     setLastDrill(null);
     setDuplicateNotice(null);
+    setLocationPopoverOpen(false);
     setBusyAction("preset");
     try {
       const res = await fetch("/api/missions", {
@@ -380,6 +447,82 @@ export const HqCommandView: React.FC<HqCommandViewProps> = ({
       } else {
         await handleApiError(res, "Could not switch terrain preset");
       }
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleLoadCustomLocation = async (target: { name: string; latDeg: number; lonDeg: number }) => {
+    setPlaying(false);
+    setComparedQuestionId(null);
+    setLastDrill(null);
+    setDuplicateNotice(null);
+    setGeocodeError(null);
+    setBusyAction("custom-location");
+    try {
+      const res = await fetch("/api/missions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          missionId: mission.id,
+          customOrigin: { latDeg: target.latDeg, lonDeg: target.lonDeg },
+          customName: target.name,
+          useLiveWeather,
+        }),
+      });
+      if (res.ok) {
+        const next = (await res.json()) as MissionState;
+        onMissionUpdate(next);
+        setLocationPopoverOpen(false);
+        notify(
+          `Loaded live 3D terrain for ${next.name || target.name} (${next.terrainSource}${
+            useLiveWeather ? " · Open-Meteo" : ""
+          }).`,
+          "success"
+        );
+      } else {
+        await handleApiError(res, "Could not load live 3D terrain for that location");
+      }
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleGeocodeSearch = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const q = locationQuery.trim();
+    if (!q) return;
+
+    const direct = parseDirectLatLon(q);
+    if (direct) {
+      await handleLoadCustomLocation({
+        name: `Custom (${direct.latDeg.toFixed(4)}, ${direct.lonDeg.toFixed(4)})`,
+        latDeg: direct.latDeg,
+        lonDeg: direct.lonDeg,
+      });
+      return;
+    }
+
+    setBusyAction("geocode");
+    setGeocodeError(null);
+    setHasSearchedLocation(true);
+    try {
+      const res = await fetch(`/api/geocode?q=${encodeURIComponent(q)}`);
+      if (res.ok) {
+        const data = await res.json();
+        const normalized = normalizeGeocodeResults(data);
+        setGeocodeResults(normalized);
+        if (normalized.length === 0) {
+          setGeocodeError(`No matches for "${q}". Try another park/peak or enter "lat, lon".`);
+        }
+      } else {
+        const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+        setGeocodeResults([]);
+        setGeocodeError(errBody.error ?? `Geocoder lookup failed (HTTP ${res.status}).`);
+      }
+    } catch {
+      setGeocodeResults([]);
+      setGeocodeError("Geocoder unreachable — enter \"lat, lon\" directly (e.g. 37.9235, -122.5965).");
     } finally {
       setBusyAction(null);
     }
@@ -711,70 +854,14 @@ export const HqCommandView: React.FC<HqCommandViewProps> = ({
     }
   };
 
-  const handleLoadDemoCanyonFrame = () => {
-    const dataUrl = generateDemoCanyonFrameDataUrl();
-    if (!dataUrl) {
-      notify("Browser canvas unavailable to synthesize demo canyon frame.", "warning");
-      return;
-    }
-    setAerialImageB64(dataUrl);
-    setAerialImageMimeType("image/jpeg");
-    setAerialFrameLabel("Synthetic Demo Canyon Frame (JPEG)");
-    notify("Loaded labeled synthetic canyon JPEG frame — ready to run Aerial Sweep.", "info");
-  };
-
-  const handleDroneSweep = async () => {
-    if (!aerialImageB64) {
-      notify("Upload a real aerial image or click Load Demo Canyon Frame first.", "warning");
-      return;
-    }
-    setBusyAction("drone");
-    try {
-      const mimeType = aerialImageMimeType ?? extractMimeTypeFromDataUrl(aerialImageB64);
-      const res = await fetch(`/api/missions/${encodeURIComponent(mission.id)}/drone-sweep`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          imageBase64: aerialImageB64,
-          imageMimeType: mimeType,
-        }),
-      });
-      if (res.ok) {
-        const data = (await res.json()) as {
-          sweep: {
-            candidates: unknown[];
-            geminiLive: boolean;
-            modelUsed: string;
-            analysisSummary?: string;
-            receipt?: GeminiRuntimeReceipt;
-          };
-          state: MissionState;
-        };
-        if (data.sweep.receipt) {
-          setLastAerialReceipt(data.sweep.receipt);
-          setLastLocalReceipt(data.sweep.receipt);
-        }
-        onMissionUpdate(data.state);
-        notify(
-          data.sweep.candidates.length > 0
-            ? `Aerial sweep spotted ${data.sweep.candidates.length} image-space candidate(s) (${data.sweep.modelUsed}).`
-            : data.sweep.analysisSummary ?? `Aerial sweep completed (${data.sweep.modelUsed}) — 0 verified candidates.`,
-          data.sweep.candidates.length > 0 ? "success" : "info"
-        );
-      } else {
-        await handleApiError(res, "Aerial sweep failed");
-      }
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
   // ---- Tab 4: Minimax Robust Ridge Relay & Offline PF2 Exact-Once Merge ----
   const handleOptimizeRelay = async () => {
     setBusyAction("relay");
     try {
       const res = await fetch(`/api/missions/${encodeURIComponent(mission.id)}/relay/optimize`, {
         method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ hardwareProfile: relayHardware }),
       });
       if (res.ok) {
         const data = (await res.json()) as { state?: MissionState };
@@ -782,12 +869,16 @@ export const HqCommandView: React.FC<HqCommandViewProps> = ({
           onMissionUpdate(data.state);
           const rs = data.state.relaySummary;
           if (rs?.status === "no_positive_gain") {
-            notify("No accessible ridge candidate delivers positive RF gain over baseline.", "warning");
+            notify(
+              `No accessible ridge candidate delivers positive RF gain for ${rs.hardwareLabel || relayHardware}.`,
+              "warning"
+            );
           } else if (rs) {
+            const rangeText = `${Math.round(rs.maxRangeMeters).toLocaleString("en-US")}m LOS`;
             notify(
               rs.isRobustMultiScenario
-                ? `Minimax robust ridge candidate found (+${rs.worstCaseGainPct.toFixed(1)}% worst-case across branches) — confirm placement to deploy.`
-                : `Ridge relay candidate computed (+${rs.gainPct.toFixed(1)}% active POA) — click Confirm Ridge Placement to deploy.`,
+                ? `Minimax robust ridge candidate found (+${rs.worstCaseGainPct.toFixed(1)}% worst-case · ${rangeText}) — confirm placement to deploy.`
+                : `Ridge relay candidate computed (+${rs.gainPct.toFixed(1)}% active POA · ${rangeText}) — click Confirm Ridge Placement to deploy.`,
               "info"
             );
           }
@@ -992,6 +1083,27 @@ export const HqCommandView: React.FC<HqCommandViewProps> = ({
   const coop = mission.cooperationGrid;
   const activeTdoa = lastDrill?.tdoa ?? mission.lastTdoa;
 
+  const multiModalSplit = mission.droneStream?.multiModalSplit ?? null;
+  const splitTotalMass =
+    (multiModalSplit?.openTerrainPoaMass ?? 0) + (multiModalSplit?.denseCanopyPoaMass ?? 0);
+  const openTerrainPct =
+    splitTotalMass > 1e-6
+      ? Math.round(((multiModalSplit?.openTerrainPoaMass ?? 0) / splitTotalMass) * 100)
+      : 0;
+  const denseCanopyPct = splitTotalMass > 1e-6 ? 100 - openTerrainPct : 0;
+
+  const hasPresetMatch = presets.some((p) => p.id === mission.presetId);
+  const selectedRelayFallback =
+    RELAY_HARDWARE_OPTIONS.find(
+      (o) => o.id === (mission.relaySummary?.hardwareProfile ?? relayHardware)
+    ) ?? RELAY_HARDWARE_OPTIONS[2]!;
+  const relayBannerHwLabel = mission.relaySummary?.hardwareLabel || selectedRelayFallback.fullLabel;
+  const relayBannerRangeMeters =
+    typeof mission.relaySummary?.maxRangeMeters === "number" &&
+    Number.isFinite(mission.relaySummary.maxRangeMeters)
+      ? mission.relaySummary.maxRangeMeters
+      : selectedRelayFallback.maxRangeMeters;
+
   // Identify ledger clue events that are still active (accepted & not retracted)
   const retractedEventIds = useMemo(() => {
     const set = new Set<string>();
@@ -1045,21 +1157,34 @@ export const HqCommandView: React.FC<HqCommandViewProps> = ({
           </div>
         </div>
 
-        {/* Mobile Row 2: Full-width Preset Selector + Compact Telemetry Ticker */}
+        {/* Mobile Row 2: Full-width Preset Selector + Any Place Button + Compact Telemetry Ticker */}
         <div className="mobile-subbar">
-          <select
-            aria-label="Select Backcountry Terrain Preset"
-            className="preset-select"
-            value={mission.presetId}
-            disabled={busyAction === "preset"}
-            onChange={(e) => handlePresetChange(e.target.value)}
-          >
-            {presets.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name}
-              </option>
-            ))}
-          </select>
+          <div className="mobile-preset-row">
+            <select
+              aria-label="Select Backcountry Terrain Preset"
+              className="preset-select"
+              value={mission.presetId}
+              disabled={busyAction === "preset" || busyAction === "custom-location"}
+              onChange={(e) => handlePresetChange(e.target.value)}
+            >
+              {!hasPresetMatch && <option value={mission.presetId}>{mission.name}</option>}
+              {presets.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              className={`any-place-btn ${locationPopoverOpen ? "active" : ""}`}
+              aria-expanded={locationPopoverOpen}
+              aria-controls="location-search-popover"
+              disabled={busyAction === "custom-location"}
+              onClick={() => setLocationPopoverOpen((v) => !v)}
+            >
+              <Globe size={13} /> Any Place
+            </button>
+          </div>
           <div className="mobile-kpi-ticker">
             <span>
               POS <strong>{(mission.cumulativePos * 100).toFixed(1)}%</strong>
@@ -1079,19 +1204,32 @@ export const HqCommandView: React.FC<HqCommandViewProps> = ({
 
         {/* Desktop Controls Row */}
         <div className="topbar-controls">
-          <select
-            aria-label="Select Backcountry Terrain Preset"
-            className="preset-select"
-            value={mission.presetId}
-            disabled={busyAction === "preset"}
-            onChange={(e) => handlePresetChange(e.target.value)}
-          >
-            {presets.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name}
-              </option>
-            ))}
-          </select>
+          <div className="preset-place-group">
+            <select
+              aria-label="Select Backcountry Terrain Preset"
+              className="preset-select"
+              value={mission.presetId}
+              disabled={busyAction === "preset" || busyAction === "custom-location"}
+              onChange={(e) => handlePresetChange(e.target.value)}
+            >
+              {!hasPresetMatch && <option value={mission.presetId}>{mission.name}</option>}
+              {presets.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              className={`any-place-btn ${locationPopoverOpen ? "active" : ""}`}
+              aria-expanded={locationPopoverOpen}
+              aria-controls="location-search-popover"
+              disabled={busyAction === "custom-location"}
+              onClick={() => setLocationPopoverOpen((v) => !v)}
+            >
+              <Globe size={13} /> Any Place
+            </button>
+          </div>
 
           <div className="metric-strip">
             <div className="metric-pill">
@@ -1138,6 +1276,119 @@ export const HqCommandView: React.FC<HqCommandViewProps> = ({
           </div>
         </div>
       </header>
+
+      {/* Search Any Location on Earth Floating Popover */}
+      {locationPopoverOpen && (
+        <div
+          id="location-search-popover"
+          ref={locationPopoverRef}
+          className="location-popover"
+          role="dialog"
+          aria-label="Search Any Location on Earth"
+        >
+          <div className="location-popover-head">
+            <span className="section-title">
+              <Globe size={14} /> Search Any Location on Earth
+            </span>
+            <button
+              type="button"
+              className="toast-close"
+              aria-label="Close location search"
+              onClick={() => setLocationPopoverOpen(false)}
+            >
+              <X size={15} />
+            </button>
+          </div>
+
+          <form className="location-search-row" onSubmit={handleGeocodeSearch}>
+            <input
+              ref={locationSearchInputRef}
+              type="text"
+              className="text-input"
+              aria-label="Search park, mountain, or latitude and longitude"
+              placeholder="Park, mountain, or lat, lon (e.g. Zion Narrows)"
+              value={locationQuery}
+              onChange={(e) => {
+                setLocationQuery(e.target.value);
+                if (geocodeError) setGeocodeError(null);
+              }}
+            />
+            <button
+              type="submit"
+              className="btn btn-acoustic"
+              disabled={
+                busyAction === "geocode" ||
+                busyAction === "custom-location" ||
+                !locationQuery.trim()
+              }
+            >
+              <Search size={13} />
+              {busyAction === "geocode"
+                ? "..."
+                : busyAction === "custom-location"
+                  ? "Loading"
+                  : "Search"}
+            </button>
+          </form>
+
+          <button
+            type="button"
+            role="switch"
+            aria-checked={useLiveWeather}
+            className="switch-row location-weather-toggle"
+            onClick={() => setUseLiveWeather((v) => !v)}
+          >
+            <span>Use Live Weather (Open-Meteo)</span>
+            <span className={`switch-track ${useLiveWeather ? "on" : ""}`}>
+              <span className="switch-thumb" />
+            </span>
+          </button>
+
+          {geocodeError && <div className="location-status-msg warning">{geocodeError}</div>}
+
+          {busyAction === "custom-location" && (
+            <div className="location-status-msg info">
+              Fetching live AWS Terrarium 3D DEM tiles{useLiveWeather ? " & Open-Meteo weather" : ""}...
+            </div>
+          )}
+
+          {geocodeResults.length > 0 && (
+            <div className="location-results-list" role="listbox" aria-label="Geocoded locations">
+              {geocodeResults.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className="location-result-btn"
+                  disabled={busyAction === "custom-location"}
+                  onClick={() =>
+                    handleLoadCustomLocation({
+                      name: item.name,
+                      latDeg: item.latDeg,
+                      lonDeg: item.lonDeg,
+                    })
+                  }
+                >
+                  <span className="location-result-name">{item.name}</span>
+                  <span className="location-result-meta">
+                    {item.subtitle ? `${item.subtitle} · ` : ""}
+                    {item.latDeg.toFixed(4)}°, {item.lonDeg.toFixed(4)}°
+                    {typeof item.elevationMeters === "number"
+                      ? ` · ${Math.round(item.elevationMeters)}m`
+                      : ""}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {!geocodeError && geocodeResults.length === 0 && !hasSearchedLocation && (
+            <div className="location-hint-line">
+              Origin {mission.origin.latDeg.toFixed(4)}°, {mission.origin.lonDeg.toFixed(4)}° · Enter any peak,
+              trailhead, or paste <code>37.9235, -122.5965</code>.
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Top-Center Floating Dispatch Summary Pill over 3D Terrain */}
       {latestEvent && (
@@ -1513,6 +1764,42 @@ export const HqCommandView: React.FC<HqCommandViewProps> = ({
                   </div>
                 )}
               </div>
+
+              {/* Canopy-Aware Multi-Modal Split (Drone Sweep vs Foot & K9) */}
+              {multiModalSplit && (
+                <div className="section-card">
+                  <div className="section-head">
+                    <span className="section-title">
+                      <Layers size={14} /> Canopy-Aware Split
+                    </span>
+                    <span className="section-meta">
+                      {multiModalSplit.aerialClearedAreaKm2 > 0
+                        ? `${multiModalSplit.aerialClearedAreaKm2.toFixed(2)} km² swept`
+                        : "Multi-Modal"}
+                    </span>
+                  </div>
+
+                  <div
+                    className="canopy-split-bar"
+                    role="img"
+                    aria-label={`Open Terrain ${openTerrainPct}% assigned to Drone Sweep; Dense Canopy ${denseCanopyPct}% assigned to Foot and K9`}
+                  >
+                    <div className="canopy-split-open" style={{ width: `${openTerrainPct}%` }} />
+                    <div className="canopy-split-dense" style={{ width: `${denseCanopyPct}%` }} />
+                  </div>
+
+                  <div className="canopy-split-row">
+                    <div className="canopy-split-cell open">
+                      <span className="canopy-split-pct">Open Terrain {openTerrainPct}%</span>
+                      <span className="canopy-split-role">→ Drone Sweep</span>
+                    </div>
+                    <div className="canopy-split-cell dense">
+                      <span className="canopy-split-pct">Dense Canopy {denseCanopyPct}%</span>
+                      <span className="canopy-split-role">→ Foot &amp; K9</span>
+                    </div>
+                  </div>
+                </div>
+              )}
 
               {/* Blind Acoustic Drill (SIM) + Real Phone Sync + Swarm Controls */}
               <div className="section-card">
@@ -1981,104 +2268,12 @@ export const HqCommandView: React.FC<HqCommandViewProps> = ({
                 })}
               </div>
 
-              {/* Aerial Frame Sweep Card */}
-              <div className="section-card">
-                <div className="section-head">
-                  <span className="section-title">
-                    <Eye size={14} /> Aerial Frame Sweep
-                  </span>
-                  <span className="section-meta">
-                    {isGeminiConfigured ? "neon + decision-2" : "Image Required"}
-                  </span>
-                </div>
-
-                <div className="btn-row">
-                  <button type="button" className="btn" onClick={() => aerialFileInputRef.current?.click()}>
-                    <Upload size={13} /> Upload Frame
-                  </button>
-                  <button type="button" className="btn btn-amber" onClick={handleLoadDemoCanyonFrame}>
-                    Demo Canyon Frame
-                  </button>
-                </div>
-
-                <input
-                  ref={aerialFileInputRef}
-                  type="file"
-                  accept="image/png,image/jpeg,image/webp,image/*"
-                  style={{ display: "none" }}
-                  onChange={(e) =>
-                    handleImagePick(e, (dataUrl, mime, name) => {
-                      setAerialImageB64(dataUrl);
-                      setAerialImageMimeType(mime);
-                      setAerialFrameLabel(`${name} (${mime})`);
-                    })
-                  }
-                />
-
-                {aerialImageB64 && (
-                  <>
-                    <div className="aerial-preview-wrap">
-                      <img
-                        src={aerialImageB64}
-                        alt={aerialFrameLabel ?? "Loaded aerial terrain frame"}
-                        className="aerial-preview-img"
-                      />
-                      {mission.dronePins.map((pin) => (
-                        <div
-                          key={pin.id}
-                          className={`aerial-box ${pin.decisionVerified ? "verified" : ""}`}
-                          style={{
-                            left: `${Math.max(4, Math.min(96, pin.imageX * 100))}%`,
-                            top: `${Math.max(6, Math.min(94, pin.imageY * 100))}%`,
-                          }}
-                        >
-                          <span className="aerial-box-tag">
-                            [{Math.round(pin.imageX * 100)}%, {Math.round(pin.imageY * 100)}%]
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                    <div style={{ fontFamily: "var(--font-mono)", fontSize: "9.5px", color: "var(--ink-secondary)" }}>
-                      Frame: {aerialFrameLabel}
-                    </div>
-                  </>
-                )}
-
-                <button
-                  type="button"
-                  className="btn btn-acoustic"
-                  disabled={busyAction === "drone" || !aerialImageB64}
-                  onClick={handleDroneSweep}
-                >
-                  <Eye size={13} />
-                  {busyAction === "drone" ? "Running Vision + Decision-2..." : "Run Aerial Sweep"}
-                </button>
-
-                {lastAerialReceipt && renderReceiptControl(lastAerialReceipt)}
-
-                {mission.dronePins.map((pin) => (
-                  <div key={pin.id} className="clue-card">
-                    <div className="clue-card-top">
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ fontWeight: 600, fontSize: "11px" }}>{pin.label}</div>
-                        <div style={{ fontFamily: "var(--font-mono)", fontSize: "9.5px", color: "var(--accent-acoustic)" }}>
-                          Image [{Math.round(pin.imageX * 100)}%, {Math.round(pin.imageY * 100)}%] ·{" "}
-                          {Math.round(pin.confidenceNoul * 100)}%
-                          {pin.location
-                            ? ` · (${Math.round(pin.location.eastMeters)}m E, ${Math.round(pin.location.northMeters)}m N)`
-                            : " · Image-space only"}
-                        </div>
-                        <div style={{ fontSize: "10px", color: "var(--ink-secondary)", marginTop: "2px" }}>
-                          {pin.visualEvidence}
-                        </div>
-                      </div>
-                      <span className={`disp-badge ${pin.decisionVerified ? "accepted" : "uncertain"}`}>
-                        {pin.decisionVerified ? "DECISION-2 OK" : "UNVERIFIED"}
-                      </span>
-                    </div>
-                  </div>
-                ))}
-              </div>
+              {/* Continuous Drone Video & Photogrammetry Sweeper */}
+              <DroneVideoSweeper
+                mission={mission}
+                onMissionUpdate={onMissionUpdate}
+                onNotice={notify}
+              />
             </>
           )}
 
@@ -2098,6 +2293,26 @@ export const HqCommandView: React.FC<HqCommandViewProps> = ({
                   Computes the single accessible ridge high point maximizing worst-case RF line-of-sight over active POA
                   (or across all counterfactual branches). Never auto-deployed without explicit commander confirmation.
                 </p>
+
+                <div className="relay-hw-grid" role="radiogroup" aria-label="Ridge relay hardware profile">
+                  {RELAY_HARDWARE_OPTIONS.map((opt) => {
+                    const selected = relayHardware === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={selected}
+                        className={`relay-hw-btn ${selected ? "active" : ""}`}
+                        disabled={busyAction === "relay"}
+                        onClick={() => setRelayHardware(opt.id)}
+                      >
+                        <span className="relay-hw-title">{opt.title}</span>
+                        <span className="relay-hw-range">({opt.rangeLabel})</span>
+                      </button>
+                    );
+                  })}
+                </div>
 
                 <div className="btn-row">
                   <button
@@ -2129,7 +2344,7 @@ export const HqCommandView: React.FC<HqCommandViewProps> = ({
 
                 {mission.relaySummary && (
                   <div className={`live-banner ${mission.relayDeployed ? "success" : "warning"}`}>
-                    <div>
+                    <div style={{ minWidth: 0 }}>
                       <strong>
                         {mission.relaySummary.status === "no_positive_gain"
                           ? "No Positive Ridge RF Gain Found"
@@ -2137,6 +2352,9 @@ export const HqCommandView: React.FC<HqCommandViewProps> = ({
                             ? `Minimax Multi-Scenario Worst-Case: +${mission.relaySummary.worstCaseGainPct.toFixed(1)}%`
                             : `+${mission.relaySummary.gainPct.toFixed(1)}% Active POA Covered`}
                       </strong>
+                      <div className="relay-hw-banner-meta">
+                        {relayBannerHwLabel} · {Math.round(relayBannerRangeMeters).toLocaleString("en-US")}m LOS
+                      </div>
                       <div>
                         {mission.relaySummary.baselineCoveragePct.toFixed(0)}% →{" "}
                         {mission.relaySummary.optimizedCoveragePct.toFixed(0)}% at ridge (
@@ -2554,7 +2772,7 @@ export const HqCommandView: React.FC<HqCommandViewProps> = ({
               Relay / Accepted Clue
             </span>
           )}
-          {mission.dronePins.length > 0 && (
+          {(mission.dronePins.length > 0 || (mission.droneStream?.tracks?.length ?? 0) > 0) && (
             <span>
               <i className="legend-dot" style={{ background: "#f59e0b" }} />
               Aerial Candidate

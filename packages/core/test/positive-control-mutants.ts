@@ -8,18 +8,23 @@ import {
   LOST_PERSON_PROFILES,
   LostPersonDigitalTwin,
   cellIndexToLocalCenter,
+  clusterMultiFrameDetections,
   computeReceivedSoundLevelDb,
   computeTotalVariationDistance,
   createSyntheticCanyonTerrain,
   decodeSatelliteMicroPacket,
   encodeSatelliteMicroPacket,
   evaluateAndApplyClueFirewall,
+  optimizeRidgeRelayPlacement,
   pointToCellIndex,
   predictAcousticTravelTimeMs,
+  projectCameraFootprint,
   runCounterfactualInterviewAnalysis,
   selectMinimaxRobustCandidate,
   solveAcousticTdoa,
+  type DroneTelemetrySample,
   type FieldClueAssessment,
+  type FrameAnomalyBox,
   type SyncAudioDetection,
   type WeatherConditions,
 } from "../src/index.js";
@@ -535,6 +540,188 @@ const mutants: MutantCheck[] = [
           mutantBestIdx !== 2 &&
           mutantWorstCase <= 0,
         detail: `real minimax index=${realSelection.bestIndex} (worstCase=+${realSelection.worstCaseGain}%) vs single-scenario mutant index=${mutantBestIdx} (worstCase=+${mutantWorstCase}%)`,
+      };
+    },
+  },
+  {
+    id: "M13-ignore-canopy-aerial-pod",
+    description: "Treating 85% dense canopy as open meadow (effectiveAerialPod >= 0.70) must violate Contract 15 canopy attenuation check",
+    verifyMutantIsCaught: () => {
+      const openMeadow = {
+        ...canyon,
+        canopyDensity: new Float32Array(canyon.canopyDensity.length).fill(0.05),
+      };
+      const denseForest = {
+        ...canyon,
+        canopyDensity: new Float32Array(canyon.canopyDensity.length).fill(0.85),
+      };
+      const sample: DroneTelemetrySample = {
+        timeSec: 5,
+        position: { eastMeters: 0, northMeters: 150 },
+        altitudeAglMeters: 45,
+        headingDeg: 180,
+        gimbalPitchDeg: -85,
+        fovHorizontalDeg: 78,
+        fovVerticalDeg: 50,
+      };
+
+      const realOpen = projectCameraFootprint(openMeadow, sample);
+      const realDense = projectCameraFootprint(denseForest, sample);
+      const realRatio = realOpen.effectiveAerialPod / realDense.effectiveAerialPod;
+
+      // Mutant: ignores 85% forest canopy and computes POD as open meadow (0.05 canopy)
+      const mutantDense = projectCameraFootprint(openMeadow, sample);
+      const mutantRatio = realOpen.effectiveAerialPod / mutantDense.effectiveAerialPod;
+
+      return {
+        caughtRed:
+          realRatio > 2.5 &&
+          mutantDense.effectiveAerialPod >= 0.7 &&
+          mutantRatio <= 2.5,
+        detail: `real open/dense POD=${realOpen.effectiveAerialPod.toFixed(3)}/${realDense.effectiveAerialPod.toFixed(3)} (${realRatio.toFixed(2)}x > 2.5x) vs canopy-blind mutant dense POD=${mutantDense.effectiveAerialPod.toFixed(3)} (${mutantRatio.toFixed(2)}x, violates Contract 15)`,
+      };
+    },
+  },
+  {
+    id: "M14-accept-single-frame-glare",
+    description: "Promoting frameHits === 1 sun-glare hits to uncertain_preview instead of quarantining must violate Contract 15 glare rejection",
+    verifyMutantIsCaught: () => {
+      const boxes: FrameAnomalyBox[] = [
+        {
+          boxId: "m14-glare",
+          frameIndex: 1,
+          timeSec: 1.0,
+          imageX: 0.82,
+          imageY: 0.2,
+          widthNorm: 0.03,
+          heightNorm: 0.03,
+          colorContrastScore: 0.92,
+          pixelArea: 250,
+          projectedPoint: { eastMeters: 420, northMeters: -310 },
+          labelHint: "specular creek glare",
+        },
+        {
+          boxId: "m14-t1",
+          frameIndex: 1,
+          timeSec: 1.0,
+          imageX: 0.5,
+          imageY: 0.5,
+          widthNorm: 0.04,
+          heightNorm: 0.04,
+          colorContrastScore: 0.88,
+          pixelArea: 380,
+          projectedPoint: { eastMeters: -120, northMeters: 160 },
+          labelHint: "bright orange jacket",
+        },
+        {
+          boxId: "m14-t2",
+          frameIndex: 2,
+          timeSec: 2.0,
+          imageX: 0.5,
+          imageY: 0.5,
+          widthNorm: 0.04,
+          heightNorm: 0.04,
+          colorContrastScore: 0.89,
+          pixelArea: 400,
+          projectedPoint: { eastMeters: -115, northMeters: 165 },
+          labelHint: "bright orange jacket",
+        },
+        {
+          boxId: "m14-t3",
+          frameIndex: 3,
+          timeSec: 3.0,
+          imageX: 0.5,
+          imageY: 0.5,
+          widthNorm: 0.04,
+          heightNorm: 0.04,
+          colorContrastScore: 0.9,
+          pixelArea: 390,
+          projectedPoint: { eastMeters: -124, northMeters: 155 },
+          labelHint: "bright orange jacket",
+        },
+      ];
+
+      const realRes = clusterMultiFrameDetections(boxes, {
+        clusterRadiusMeters: 32,
+        minFramesForPersistence: 2,
+      });
+      const realGlare = realRes.tracks.find((t) => t.frameHits === 1);
+
+      // Mutant: accepts 1-frame hits into uncertain_preview (minFramesForPersistence = 1)
+      const mutantRes = clusterMultiFrameDetections(boxes, {
+        clusterRadiusMeters: 32,
+        minFramesForPersistence: 1,
+      });
+      const mutantGlare = mutantRes.tracks.find((t) => t.frameHits === 1);
+
+      return {
+        caughtRed:
+          realRes.singleFrameGlareCount === 1 &&
+          realGlare?.disposition === "quarantined" &&
+          mutantRes.singleFrameGlareCount === 0 &&
+          mutantGlare?.disposition === "uncertain_preview",
+        detail: `real singleFrameGlareCount=${realRes.singleFrameGlareCount} (${realGlare?.disposition}) vs mutant singleFrameGlareCount=${mutantRes.singleFrameGlareCount} (${mutantGlare?.disposition}, violates Contract 15)`,
+      };
+    },
+  },
+  {
+    id: "M15-ignore-starlink-wifi-45m-range-cap",
+    description: "Computing 4 km coverage while claiming starlink_wifi (45m) must violate Contract 16 strict 45m range cap",
+    verifyMutantIsCaught: () => {
+      const smallCanyon = createSyntheticCanyonTerrain({ cols: 48, rows: 48, cellSizeMeters: 50 });
+      const twin = new LostPersonDigitalTwin({
+        terrain: smallCanyon,
+        profile: LOST_PERSON_PROFILES.hiker,
+        ipp: { eastMeters: 150, northMeters: 100 },
+        agentCount: 1500,
+        seed: 1515,
+      });
+      twin.stepMinutes(30, WEATHER);
+      const existingTowers = [{ position: { eastMeters: -1500, northMeters: 0 }, antennaHeightMeters: 25 }];
+
+      const realWifi = optimizeRidgeRelayPlacement({
+        terrain: smallCanyon,
+        poaGrid: twin.poaGrid,
+        existingTowers,
+        hardwareProfile: "starlink_wifi",
+        candidateCount: 8,
+      });
+
+      // Mutant: claims starlink_wifi profile while computing 4000m range coverage
+      const mutantWifi = optimizeRidgeRelayPlacement({
+        terrain: smallCanyon,
+        poaGrid: twin.poaGrid,
+        existingTowers,
+        hardwareProfile: "starlink_wifi",
+        maxRangeMeters: 4000,
+        candidateCount: 8,
+      });
+
+      const countCellsGainingBeyond45m = (res: typeof realWifi): number => {
+        let leaked = 0;
+        for (let i = 0; i < res.optimizedSignalGrid.length; i++) {
+          const pt = cellIndexToLocalCenter(smallCanyon, i);
+          const dist = Math.hypot(
+            pt.eastMeters - res.recommendedRelayPoint.eastMeters,
+            pt.northMeters - res.recommendedRelayPoint.northMeters
+          );
+          if (dist > 45 && (res.optimizedSignalGrid[i] ?? 0) - (res.baselineSignalGrid[i] ?? 0) > 1e-6) {
+            leaked++;
+          }
+        }
+        return leaked;
+      };
+
+      const realLeaked = countCellsGainingBeyond45m(realWifi);
+      const mutantLeaked = countCellsGainingBeyond45m(mutantWifi);
+
+      return {
+        caughtRed:
+          realWifi.maxRangeMeters === 45 &&
+          realLeaked === 0 &&
+          mutantWifi.hardwareProfile === "starlink_wifi" &&
+          mutantLeaked > 0,
+        detail: `real starlink_wifi leakedBeyond45m=${realLeaked} cells vs 4km-mutant claiming starlink_wifi leakedBeyond45m=${mutantLeaked} cells (contract requires 0)`,
       };
     },
   },

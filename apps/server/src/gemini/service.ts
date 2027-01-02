@@ -4,6 +4,7 @@ import {
   LOST_PERSON_PROFILES,
   extractGroundedWitnessAmbiguities,
   type ClarifyingQuestion,
+  type EvidenceDisposition,
   type GeminiRuntimeReceipt,
   type GroundedWitnessAmbiguityResult,
   type LocalPointMeters,
@@ -230,6 +231,18 @@ export interface DroneSweepResult {
   candidates: DroneSweepCandidate[];
   analysisSummary: string;
   latencyMs: number;
+  receipt: GeminiRuntimeReceipt;
+}
+
+export interface DroneFrameCropInspectionResult {
+  geminiLive: boolean;
+  fallbackUsed: boolean;
+  fallbackReason?: string;
+  modelUsed: string;
+  verifiedSubjectAnomaly: boolean;
+  decisionAuthenticityNoul: number;
+  disposition: EvidenceDisposition;
+  visualEvidence: string;
   receipt: GeminiRuntimeReceipt;
 }
 
@@ -1394,6 +1407,317 @@ export class GeminiSarService {
   }
 
   /**
+   * Hardened 2-stage aerial crop inspector for multi-frame drone stream tracks:
+   * 1. Physics-first multi-frame glare rejection (`frameHits < 2` quarantined immediately with zero API calls).
+   * 2. Live 2-stage Gemini pipeline (`gemini-4-neon` vision + `code_execution`, confirmed by
+   *    `gemini-decision-2` via `evaluateFieldClue`, failing CLOSED if Stage 2 is malformed/unconfirmed).
+   * 3. Honest local standby preview when `GEMINI_API_KEY` or crop image is absent — never fabricates
+   *    an AI-verified lock offline; holds persistent anomalies as `uncertain_preview` for commander review.
+   * All multi-frame detections >= 0.35 route to `uncertain_preview` for explicit human-in-the-loop
+   * Accept/Retract accountability on the filmstrip.
+   */
+  async inspectDroneFrameCrop(params: {
+    subjectBrief: string;
+    cropDataUrl?: string;
+    labelHint: string;
+    colorContrastScore: number;
+    frameHits: number;
+    elapsedMinutes: number;
+    isSimulatedFlight: boolean;
+  }): Promise<DroneFrameCropInspectionResult> {
+    const start = Date.now();
+
+    // 1. Physics-First Multi-Frame Glare Rejection (zero Gemini API calls spent on single-frame flashes)
+    if (!Number.isFinite(params.frameHits) || params.frameHits < 2) {
+      const latencyMs = Date.now() - start;
+      const modelUsed = "Physics Multi-Frame Filter (Glare Rejection)";
+      const visualEvidence = sanitizeOperationalText(
+        "Single-frame transient glare/reflection rejected — requires >=2 persistent frames."
+      ).safeText;
+
+      return {
+        geminiLive: false,
+        fallbackUsed: false,
+        modelUsed,
+        verifiedSubjectAnomaly: false,
+        decisionAuthenticityNoul: 0.12,
+        disposition: "quarantined",
+        visualEvidence,
+        receipt: buildReceipt({
+          capability: "aerial_sweep",
+          modelRequested: "gemini-4-neon",
+          modelUsed,
+          geminiLive: false,
+          fallbackUsed: false,
+          latencyMs,
+          approvalStatus: "auto_logged",
+        }),
+      };
+    }
+
+    const persistentFrames = Math.floor(params.frameHits);
+    const contrast = clamp01(
+      Number.isFinite(params.colorContrastScore) ? params.colorContrastScore : 0
+    );
+    const safeLabelHint = sanitizeOperationalText(
+      params.labelHint && params.labelHint.trim().length > 0
+        ? params.labelHint.trim()
+        : "aerial visual patch"
+    ).safeText;
+
+    const buildLocalStandbyResult = (fallbackReason: string): DroneFrameCropInspectionResult => {
+      const latencyMs = Date.now() - start;
+      const modelUsed = "Local Pixel Triage (Standby)";
+      const flightLabel = params.isSimulatedFlight ? "Simulated flight" : "Aerial stream";
+
+      if (contrast >= 0.55) {
+        const score = round2(0.45 + 0.22 * contrast);
+        const visualEvidence = sanitizeOperationalText(
+          `${flightLabel} persistent multi-frame anomaly (${persistentFrames} frames, contrast ${Math.round(
+            contrast * 100
+          )}%, hint: ${safeLabelHint}). Gemini Vision verification is on standby — pixel crop held in filmstrip as uncertain preview for commander review.`
+        ).safeText;
+
+        return {
+          geminiLive: false,
+          fallbackUsed: true,
+          fallbackReason,
+          modelUsed,
+          verifiedSubjectAnomaly: false,
+          decisionAuthenticityNoul: score,
+          disposition: "uncertain_preview",
+          visualEvidence,
+          receipt: buildReceipt({
+            capability: "aerial_sweep",
+            modelRequested: "gemini-4-neon",
+            modelUsed,
+            geminiLive: false,
+            fallbackUsed: true,
+            fallbackReason,
+            latencyMs,
+            approvalStatus: "pending_review",
+          }),
+        };
+      }
+
+      const score = round2(0.18 + 0.28 * contrast);
+      const visualEvidence = sanitizeOperationalText(
+        `${flightLabel} low-contrast persistent patch (${persistentFrames} frames, contrast ${Math.round(
+          contrast * 100
+        )}%, hint: ${safeLabelHint}) below standby visual threshold — quarantined while Gemini Vision verification is on standby.`
+      ).safeText;
+
+      return {
+        geminiLive: false,
+        fallbackUsed: true,
+        fallbackReason,
+        modelUsed,
+        verifiedSubjectAnomaly: false,
+        decisionAuthenticityNoul: score,
+        disposition: "quarantined",
+        visualEvidence,
+        receipt: buildReceipt({
+          capability: "aerial_sweep",
+          modelRequested: "gemini-4-neon",
+          modelUsed,
+          geminiLive: false,
+          fallbackUsed: true,
+          fallbackReason,
+          latencyMs,
+          approvalStatus: "auto_logged",
+        }),
+      };
+    };
+
+    // 2. Honest Local Preview Fallback when Gemini API key or cropped image is not available
+    if (!this.v1betaClient) {
+      return buildLocalStandbyResult(
+        "GEMINI_API_KEY not configured; Gemini Vision verification is on standby."
+      );
+    }
+
+    if (!params.cropDataUrl || params.cropDataUrl.trim().length === 0) {
+      return buildLocalStandbyResult(
+        "No cropped aerial image data URL provided; holding local standby preview without live Gemini Vision call."
+      );
+    }
+
+    const budget = this.tryConsumeDailyBudget();
+    if (!budget.allowed) {
+      return buildLocalStandbyResult(
+        `Daily Gemini API call budget exhausted (${budget.used}/${budget.limit}); holding local standby preview.`
+      );
+    }
+
+    // 3. Live Gemini 2-Stage Pipeline
+    const parsedImage = parseBase64Image(params.cropDataUrl);
+    try {
+      const stage1Interaction = await withBackoff(async () =>
+        this.v1betaClient!.interactions.create({
+          model: "gemini-4-neon",
+          tools: [{ type: "code_execution" }],
+          input: [
+            {
+              type: "image",
+              data: parsedImage.data,
+              mime_type: parsedImage.mimeType,
+            },
+            {
+              type: "text",
+              text: [
+                `You are PATHFINDER's aerial Search & Rescue crop inspector. Inspect this cropped aerial patch (${persistentFrames} persistent frames, color contrast ${Math.round(
+                  contrast * 100
+                )}%, hint: "${safeLabelHint}") against the missing subject profile: ${params.subjectBrief}.`,
+                "HARD POLICY: Pure search logistics and visual anomaly spotting ONLY. NEVER provide clinical, diagnostic, or medical advice. NEVER invent GPS coordinates.",
+                "Use Python code execution if helpful to inspect color distribution, shape, and contrast in the cropped patch.",
+                'Return ONLY valid JSON: {"isHumanOrGear": boolean, "visualEvidence": string, "confidence": number (0..1)}',
+              ].join("\n"),
+            },
+          ],
+        })
+      );
+
+      const rawText = stage1Interaction.output_text ?? "";
+      const jsonMatch = rawText.match(/\{[\s\S]*\}/);
+      if (!jsonMatch) {
+        throw new Error("Unstructured gemini-4-neon crop inspection output");
+      }
+      const parsed = JSON.parse(jsonMatch[0]) as {
+        isHumanOrGear?: unknown;
+        visualEvidence?: unknown;
+        confidence?: unknown;
+      };
+
+      if (
+        typeof parsed.isHumanOrGear !== "boolean" ||
+        typeof parsed.confidence !== "number" ||
+        !Number.isFinite(parsed.confidence)
+      ) {
+        throw new Error("Incomplete gemini-4-neon crop inspection JSON fields");
+      }
+
+      const stage1IsHumanOrGear = parsed.isHumanOrGear;
+      const stage1Confidence = round3(clamp01(parsed.confidence));
+      const stage1Evidence = sanitizeOperationalText(
+        typeof parsed.visualEvidence === "string" && parsed.visualEvidence.trim().length > 0
+          ? parsed.visualEvidence.trim()
+          : stage1IsHumanOrGear
+            ? "Persistent aerial crop exhibits subject-consistent fabric or gear contrast."
+            : "Persistent aerial crop appears consistent with natural terrain clutter or reflection."
+      ).safeText;
+
+      // Stage 2: Calibrated confirmation via `gemini-decision-2` (`evaluateFieldClue`)
+      const decisionCheck = await this.evaluateFieldClue({
+        subjectBrief: params.subjectBrief,
+        clueDescription: [
+          `Multi-frame aerial drone crop (${persistentFrames} persistent frames, contrast ${Math.round(
+            contrast * 100
+          )}%, hint: ${safeLabelHint}).`,
+          `Stage-1 Gemini 4 Neon finding (isHumanOrGear=${stage1IsHumanOrGear}, confidence=${stage1Confidence.toFixed(
+            2
+          )}): ${stage1Evidence}`,
+        ].join(" "),
+        elapsedMinutes: Number.isFinite(params.elapsedMinutes)
+          ? Math.max(0, params.elapsedMinutes)
+          : 60,
+        imageBase64: params.cropDataUrl,
+        imageMimeType: parsedImage.mimeType,
+      });
+
+      // Strict FAIL-CLOSED guard if Stage 2 did not produce a live calibrated verdict
+      if (!decisionCheck.geminiLive) {
+        const latencyMs = Date.now() - start;
+        const modelUsed = "gemini-4-neon + gemini-decision-2 (fail-closed)";
+        const fallbackReason =
+          decisionCheck.fallbackReason ??
+          "Stage-2 gemini-decision-2 confirmation unavailable or malformed; failed closed.";
+        const visualEvidence = sanitizeOperationalText(
+          `Stage-2 calibrated confirmation failed closed — aerial crop quarantined with 0.00 score pending live verification.`
+        ).safeText;
+
+        return {
+          geminiLive: false,
+          fallbackUsed: true,
+          fallbackReason,
+          modelUsed,
+          verifiedSubjectAnomaly: false,
+          decisionAuthenticityNoul: 0,
+          disposition: "quarantined",
+          visualEvidence,
+          receipt: buildReceipt({
+            capability: "aerial_sweep",
+            modelRequested: "gemini-4-neon",
+            modelUsed,
+            geminiLive: false,
+            fallbackUsed: true,
+            fallbackReason,
+            latencyMs,
+            approvalStatus: "pending_review",
+          }),
+        };
+      }
+
+      const decisionComposite = computeCompositeNoul(
+        decisionCheck.matchesSubjectNoul,
+        decisionCheck.freshnessValidNoul,
+        decisionCheck.notDecoyNoul
+      );
+
+      // Reconcile Stage 1 visual finding and Stage 2 calibrated Decision score conservatively
+      const finalScore = stage1IsHumanOrGear
+        ? round3(Math.min(stage1Confidence, decisionComposite))
+        : round3(Math.min(decisionComposite, clamp01(1 - stage1Confidence), 0.34));
+
+      const disposition: EvidenceDisposition =
+        finalScore < 0.35 ? "quarantined" : "uncertain_preview";
+      const verifiedSubjectAnomaly = stage1IsHumanOrGear && finalScore >= 0.72;
+      const flightPrefix = params.isSimulatedFlight ? "[Simulated flight] " : "";
+      const routingNote = verifiedSubjectAnomaly
+        ? "Verified subject anomaly — held in filmstrip for commander Accept/Retract confirmation."
+        : disposition === "uncertain_preview"
+          ? "Moderate aerial candidate — held as uncertain preview for commander filmstrip review."
+          : "Quarantined as probable non-subject terrain or decoy.";
+
+      const visualEvidence = sanitizeOperationalText(
+        `${flightPrefix}${stage1Evidence} [Decision-2: match=${Math.round(
+          decisionCheck.matchesSubjectNoul * 100
+        )}%, freshness=${Math.round(
+          decisionCheck.freshnessValidNoul * 100
+        )}%, non-decoy=${Math.round(
+          decisionCheck.notDecoyNoul * 100
+        )}% -> score=${finalScore.toFixed(2)}] ${routingNote}`
+      ).safeText;
+
+      const latencyMs = Date.now() - start;
+      const modelUsed = "gemini-4-neon + gemini-decision-2";
+
+      return {
+        geminiLive: true,
+        fallbackUsed: false,
+        modelUsed,
+        verifiedSubjectAnomaly,
+        decisionAuthenticityNoul: finalScore,
+        disposition,
+        visualEvidence,
+        receipt: buildReceipt({
+          capability: "aerial_sweep",
+          modelRequested: "gemini-4-neon",
+          modelUsed,
+          geminiLive: true,
+          fallbackUsed: false,
+          latencyMs,
+          approvalStatus: disposition === "uncertain_preview" ? "pending_review" : "auto_logged",
+        }),
+      };
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message.slice(0, 120) : "unavailable";
+      return buildLocalStandbyResult(
+        `Live Gemini 4 Neon crop inspection failed (${errMsg}); held on local standby without AI verification.`
+      );
+    }
+  }
+
+  /**
    * Generates a real printable ICS-204 Assignment Sheet + optional spoken 60-second Executive
    * Shift-Change Audio Briefing via `gemini-3.8-flash-tts` (`audio/wav`).
    */
@@ -1682,6 +2006,10 @@ export class GeminiSarService {
 
 function clamp01(val: number): number {
   return Math.max(0, Math.min(1, val));
+}
+
+function round2(val: number): number {
+  return Math.round(val * 100) / 100;
 }
 
 function round3(val: number): number {

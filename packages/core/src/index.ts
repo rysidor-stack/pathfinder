@@ -10,4 +10,5 @@ export * from "./sar/ledger.js";
 export * from "./acoustics/propagation.js";
 export * from "./acoustics/tdoa.js";
 export * from "./clues/firewall.js";
+export * from "./aerial/droneSweep.js";
 export * from "./benchmark/sarBenchmark.js";

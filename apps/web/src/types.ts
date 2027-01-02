@@ -3,12 +3,14 @@ import type {
   AcousticEnvelope,
   ClueFirewallResult,
   CounterfactualAnalysisResult,
+  DroneStreamState,
   FieldClueAssessment,
   GeminiRuntimeReceipt,
   GeoCoord,
   LocalPointMeters,
   LostPersonBehaviorProfile,
   MissionLedgerEntry,
+  RelayHardwareProfileId,
   SarBenchmarkReport,
   SearcherState,
   SwarmAssignment,
@@ -103,6 +105,9 @@ export interface MissionState {
   relaySummary: {
     status: "recommended" | "no_positive_gain";
     isRobustMultiScenario: boolean;
+    hardwareProfile: RelayHardwareProfileId;
+    hardwareLabel: string;
+    maxRangeMeters: number;
     baselineCoveragePct: number;
     optimizedCoveragePct: number;
     gainPct: number;
@@ -110,6 +115,7 @@ export interface MissionState {
     recommendedPoint: LocalPointMeters;
     recommendedElevMeters: number;
   } | null;
+  droneStream: DroneStreamState;
   clues: Array<{
     eventId: string;
     assessment: FieldClueAssessment;

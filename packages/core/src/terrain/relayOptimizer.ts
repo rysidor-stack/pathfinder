@@ -2,9 +2,44 @@ import {
   cellIndexToLocalCenter,
   computeCellShadowGrid,
   pointToCellIndex,
+  raycastTerrainBarrier,
   sampleElevationMeters,
 } from "./terrarium.js";
-import type { LocalPointMeters, TerrainGrid } from "../types.js";
+import type {
+  LocalPointMeters,
+  RelayHardwareProfile,
+  RelayHardwareProfileId,
+  TerrainGrid,
+} from "../types.js";
+
+const EARTH_RADIUS_METERS = 6371008.8;
+
+export const RELAY_HARDWARE_PROFILES: Record<RelayHardwareProfileId, RelayHardwareProfile> = {
+  starlink_wifi: {
+    id: "starlink_wifi",
+    label: "Starlink Mini (Built-In Wi-Fi Only)",
+    shortLabel: "Starlink Wi-Fi (45m)",
+    maxRangeMeters: 45,
+    antennaHeightMeters: 2,
+    notes: "Standalone dish built-in Wi-Fi 5 (~30-45m outdoor LOS; campsite/trailhead bubble only).",
+  },
+  starlink_outdoor_ap: {
+    id: "starlink_outdoor_ap",
+    label: "Starlink Mini + Outdoor Sector AP",
+    shortLabel: "Outdoor AP (500m)",
+    maxRangeMeters: 500,
+    antennaHeightMeters: 4,
+    notes: "Ethernet-fed directional outdoor Wi-Fi AP extending down-valley line-of-sight to ~500m.",
+  },
+  starlink_lora_vhf: {
+    id: "starlink_lora_vhf",
+    label: "Starlink Mini + LoRa / VHF Gateway",
+    shortLabel: "LoRa / VHF (4 km)",
+    maxRangeMeters: 4000,
+    antennaHeightMeters: 5,
+    notes: "Ridge-mounted 915 MHz LoRa / VHF text relay carrying <=160B PF2 packets up to 4+ km LOS.",
+  },
+};
 
 export {
   decodeSatelliteMicroPacket,
@@ -19,6 +54,9 @@ export interface CellTower {
 }
 
 export interface RelayOptimizationResult {
+  hardwareProfile: RelayHardwareProfileId;
+  hardwareLabel: string;
+  maxRangeMeters: number;
   baselineCoverageFractionOfPoa: number;
   optimizedCoverageFractionOfPoa: number;
   poaCoverageGainPercent: number;
@@ -31,6 +69,9 @@ export interface RelayOptimizationResult {
 
 export interface RobustMinimaxRelayResult {
   status: "recommended" | "no_positive_gain";
+  hardwareProfile: RelayHardwareProfileId;
+  hardwareLabel: string;
+  maxRangeMeters: number;
   recommendedPoint?: LocalPointMeters;
   recommendedElevMeters?: number;
   worstCaseGainPct: number;
@@ -38,6 +79,58 @@ export interface RobustMinimaxRelayResult {
   perScenarioOptimizedPct: number[];
   perScenarioGainPct: number[];
   bestCandidateSignalGrid?: Float32Array;
+}
+
+function computeRangeLimitedRelayGrid(
+  terrain: TerrainGrid,
+  relayPoint: LocalPointMeters,
+  antennaHeightMeters: number,
+  maxRangeMeters: number
+): Float32Array {
+  const coverage = new Float32Array(terrain.cols * terrain.rows);
+  if (!Number.isFinite(maxRangeMeters) || maxRangeMeters <= 0) return coverage;
+
+  const cellSpan = Math.ceil(maxRangeMeters / terrain.cellSizeMeters) + 1;
+  const centerCell = pointToCellIndex(terrain, relayPoint.eastMeters, relayPoint.northMeters);
+  const minRow = Math.max(0, centerCell.row - cellSpan);
+  const maxRow = Math.min(terrain.rows - 1, centerCell.row + cellSpan);
+  const minCol = Math.max(0, centerCell.col - cellSpan);
+  const maxCol = Math.min(terrain.cols - 1, centerCell.col + cellSpan);
+
+  const wavelengthMeters = maxRangeMeters <= 500 ? 0.125 : 0.328;
+
+  for (let r = minRow; r <= maxRow; r++) {
+    for (let c = minCol; c <= maxCol; c++) {
+      const idx = r * terrain.cols + c;
+      const cellCenter = cellIndexToLocalCenter(terrain, idx);
+      const dist = Math.hypot(
+        cellCenter.eastMeters - relayPoint.eastMeters,
+        cellCenter.northMeters - relayPoint.northMeters
+      );
+      // Strictly enforce hardware RF range limit (e.g., 45m for built-in Starlink Wi-Fi)
+      if (dist > maxRangeMeters) continue;
+
+      const ray = raycastTerrainBarrier(terrain, relayPoint, cellCenter, {
+        fromHeightAboveGroundMeters: antennaHeightMeters,
+        toHeightAboveGroundMeters: 1.5,
+        wavelengthMeters,
+        stepMeters: terrain.cellSizeMeters * 1.5,
+      });
+
+      const curvatureDropMeters =
+        (ray.horizontalDistanceMeters * ray.horizontalDistanceMeters) / (8 * EARTH_RADIUS_METERS);
+      const effObstruction = ray.maxObstructionMeters + curvatureDropMeters;
+      const rangeRatio = dist / maxRangeMeters;
+      const distSignal = Math.max(0.32, 1 - 0.68 * rangeRatio);
+      const signal = ray.isLineOfSightClear
+        ? distSignal
+        : Math.max(0, distSignal * Math.exp(-effObstruction / 18));
+
+      coverage[idx] = signal;
+    }
+  }
+
+  return coverage;
 }
 
 function computePoaWeightedCoverage(poaGrid: Float64Array, sigGrid: Float32Array): number {
@@ -187,11 +280,16 @@ export function optimizeRidgeRelayPlacement(params: {
   terrain: TerrainGrid;
   poaGrid: Float64Array;
   existingTowers: CellTower[];
+  hardwareProfile?: RelayHardwareProfileId;
+  maxRangeMeters?: number;
   relayAntennaHeightMeters?: number;
   candidateCount?: number;
 }): RelayOptimizationResult {
   const { terrain, poaGrid, existingTowers } = params;
-  const relayHeight = params.relayAntennaHeightMeters ?? 3.5; // Tripod / vehicle roof Starlink Mini + directional Wi-Fi/LTE relay
+  const profileId: RelayHardwareProfileId = params.hardwareProfile ?? "starlink_lora_vhf";
+  const profile = RELAY_HARDWARE_PROFILES[profileId] ?? RELAY_HARDWARE_PROFILES.starlink_lora_vhf;
+  const maxRangeMeters = params.maxRangeMeters ?? profile.maxRangeMeters;
+  const relayHeight = params.relayAntennaHeightMeters ?? profile.antennaHeightMeters;
   const candidateCount = params.candidateCount ?? 12;
 
   const baselineSignalGrid = computeCellShadowGrid(terrain, existingTowers);
@@ -199,13 +297,16 @@ export function optimizeRidgeRelayPlacement(params: {
   const distinctCandidates = selectReachableRidgeCandidates(terrain, candidateCount);
 
   let bestPoint: LocalPointMeters = distinctCandidates[0]?.pt ?? { eastMeters: 0, northMeters: 0 };
-  let bestCov = baselineCov;
+  let bestCov = distinctCandidates.length > 0 ? -1 : baselineCov;
   let bestGrid = baselineSignalGrid;
 
   for (const cand of distinctCandidates) {
-    const relayOnlyGrid = computeCellShadowGrid(terrain, [
-      { position: cand.pt, antennaHeightMeters: relayHeight },
-    ]);
+    const relayOnlyGrid = computeRangeLimitedRelayGrid(
+      terrain,
+      cand.pt,
+      relayHeight,
+      maxRangeMeters
+    );
     const grid = new Float32Array(baselineSignalGrid.length);
     for (let i = 0; i < grid.length; i++) {
       grid[i] = Math.max(baselineSignalGrid[i] ?? 0, relayOnlyGrid[i] ?? 0);
@@ -218,10 +319,15 @@ export function optimizeRidgeRelayPlacement(params: {
     }
   }
 
+  const finalCov = bestCov < 0 ? baselineCov : bestCov;
+
   return {
+    hardwareProfile: profile.id,
+    hardwareLabel: profile.label,
+    maxRangeMeters,
     baselineCoverageFractionOfPoa: Math.round(baselineCov * 1000) / 1000,
-    optimizedCoverageFractionOfPoa: Math.round(bestCov * 1000) / 1000,
-    poaCoverageGainPercent: Math.round((bestCov - baselineCov) * 1000) / 10,
+    optimizedCoverageFractionOfPoa: Math.round(finalCov * 1000) / 1000,
+    poaCoverageGainPercent: Math.round((finalCov - baselineCov) * 1000) / 10,
     recommendedRelayPoint: {
       eastMeters: Math.round(bestPoint.eastMeters),
       northMeters: Math.round(bestPoint.northMeters),
@@ -244,16 +350,24 @@ export function optimizeRobustMinimaxRelay(params: {
   terrain: TerrainGrid;
   scenarioPoaGrids: Float64Array[];
   existingTowers: CellTower[];
+  hardwareProfile?: RelayHardwareProfileId;
+  maxRangeMeters?: number;
   relayAntennaHeightMeters?: number;
   candidateCount?: number;
 }): RobustMinimaxRelayResult {
   const { terrain, scenarioPoaGrids, existingTowers } = params;
-  const relayHeight = params.relayAntennaHeightMeters ?? 3.5;
+  const profileId: RelayHardwareProfileId = params.hardwareProfile ?? "starlink_lora_vhf";
+  const profile = RELAY_HARDWARE_PROFILES[profileId] ?? RELAY_HARDWARE_PROFILES.starlink_lora_vhf;
+  const maxRangeMeters = params.maxRangeMeters ?? profile.maxRangeMeters;
+  const relayHeight = params.relayAntennaHeightMeters ?? profile.antennaHeightMeters;
   const candidateCount = params.candidateCount ?? 12;
 
   if (scenarioPoaGrids.length === 0) {
     return {
       status: "no_positive_gain",
+      hardwareProfile: profile.id,
+      hardwareLabel: profile.label,
+      maxRangeMeters,
       worstCaseGainPct: 0,
       perScenarioBaselinePct: [],
       perScenarioOptimizedPct: [],
@@ -273,9 +387,12 @@ export function optimizeRobustMinimaxRelay(params: {
   const gainsByCandidate: number[][] = [];
 
   for (const cand of distinctCandidates) {
-    const relayOnlyGrid = computeCellShadowGrid(terrain, [
-      { position: cand.pt, antennaHeightMeters: relayHeight },
-    ]);
+    const relayOnlyGrid = computeRangeLimitedRelayGrid(
+      terrain,
+      cand.pt,
+      relayHeight,
+      maxRangeMeters
+    );
     const combinedGrid = new Float32Array(baselineSignalGrid.length);
     for (let i = 0; i < combinedGrid.length; i++) {
       combinedGrid[i] = Math.max(baselineSignalGrid[i] ?? 0, relayOnlyGrid[i] ?? 0);
@@ -295,6 +412,9 @@ export function optimizeRobustMinimaxRelay(params: {
   if (selection.bestIndex < 0 || selection.worstCaseGain <= 1e-9) {
     return {
       status: "no_positive_gain",
+      hardwareProfile: profile.id,
+      hardwareLabel: profile.label,
+      maxRangeMeters,
       worstCaseGainPct: 0,
       perScenarioBaselinePct,
       perScenarioOptimizedPct: [...perScenarioBaselinePct],
@@ -314,6 +434,9 @@ export function optimizeRobustMinimaxRelay(params: {
 
   return {
     status: "recommended",
+    hardwareProfile: profile.id,
+    hardwareLabel: profile.label,
+    maxRangeMeters,
     recommendedPoint: {
       eastMeters: Math.round(bestCand.pt.eastMeters),
       northMeters: Math.round(bestCand.pt.northMeters),

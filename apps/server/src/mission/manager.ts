@@ -4,9 +4,12 @@ import {
   LostPersonDigitalTwin,
   MISSION_PRESETS,
   MissionEventLedger,
+  RELAY_HARDWARE_PROFILES,
+  clusterMultiFrameDetections,
   computeAcousticEnvelope,
   computeCellShadowGrid,
   computeEnvironmentalUrgency,
+  computeMultiModalCanopySplit,
   createBlindAcousticDrillDetections,
   createSyntheticCanyonTerrain,
   decodeOfflinePacketV2,
@@ -15,10 +18,13 @@ import {
   extractGroundedWitnessAmbiguities,
   fetchTerrariumTerrainGrid,
   findBestCooperativePair,
+  generateOptimalDroneCorridorPath,
   localMetersToLatLon,
   optimizeRidgeRelayPlacement,
   optimizeRobustMinimaxRelay,
   optimizeSwarmAssignments,
+  projectCameraFootprint,
+  projectImagePointToGround,
   reconstructMicroPacketPath,
   reconstructPacketV2Path,
   runCounterfactualInterviewAnalysis,
@@ -29,7 +35,11 @@ import {
   type ClarifyingQuestion,
   type ClueFirewallResult,
   type CounterfactualAnalysisResult,
+  type DroneFootprintPolygon,
+  type DroneStreamState,
+  type DroneTelemetrySample,
   type FieldClueAssessment,
+  type FrameAnomalyBox,
   type GeminiRuntimeReceipt,
   type GeoCoord,
   type GhostTwinOptions,
@@ -37,7 +47,10 @@ import {
   type LostPersonBehaviorProfile,
   type MissionLedgerEntry,
   type MissionPreset,
+  type MultiFrameTrackCandidate,
+  type MultiModalAllocationSummary,
   type OfflineMicroPacketKind,
+  type RelayHardwareProfileId,
   type RelayOptimizationResult,
   type RobustMinimaxRelayResult,
   type SarBenchmarkReport,
@@ -49,7 +62,7 @@ import {
   type WeatherConditions,
   type WitnessObservation,
 } from "@pathfinder/core";
-import type { IntakeCompilationResult } from "../gemini/service.js";
+import type { GeminiSarService, IntakeCompilationResult } from "../gemini/service.js";
 
 export const MAX_MISSIONS = 64;
 export const MISSION_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
@@ -93,6 +106,9 @@ export interface MissionClueRecord {
 export interface MissionRelaySummary {
   status: "recommended" | "no_positive_gain";
   isRobustMultiScenario: boolean;
+  hardwareProfile: RelayHardwareProfileId;
+  hardwareLabel: string;
+  maxRangeMeters: number;
   baselineCoveragePct: number;
   optimizedCoveragePct: number;
   gainPct: number;
@@ -104,6 +120,9 @@ export interface MissionRelaySummary {
 export interface RelayOptimizeResponse {
   status: "recommended" | "no_positive_gain";
   isRobustMultiScenario: boolean;
+  hardwareProfile: RelayHardwareProfileId;
+  hardwareLabel: string;
+  maxRangeMeters: number;
   baselineCoverageFractionOfPoa: number;
   optimizedCoverageFractionOfPoa: number;
   poaCoverageGainPercent: number;
@@ -115,6 +134,21 @@ export interface RelayOptimizeResponse {
   recommendedRelayElevMeters: number;
   relayDeployed: boolean;
 }
+
+export type IncomingFrameAnomalyBox = Omit<
+  FrameAnomalyBox,
+  "boxId" | "frameIndex" | "timeSec" | "widthNorm" | "heightNorm" | "colorContrastScore" | "pixelArea" | "projectedPoint" | "labelHint"
+> & {
+  boxId?: string;
+  frameIndex?: number;
+  timeSec?: number;
+  widthNorm?: number;
+  heightNorm?: number;
+  colorContrastScore?: number;
+  pixelArea?: number;
+  projectedPoint?: LocalPointMeters;
+  labelHint?: string;
+};
 
 export interface LiveMissionRecord {
   id: string;
@@ -147,6 +181,17 @@ export interface LiveMissionRecord {
   robustRelayResult: RobustMinimaxRelayResult | null;
   relaySummary: MissionRelaySummary | null;
   relayDeployed: boolean;
+  droneActive: boolean;
+  droneIsSimulatedFlight: boolean;
+  droneFramesParsed: number;
+  droneGlareRejected: number;
+  droneClearedAreaKm2: number;
+  droneLatestTelemetry: DroneTelemetrySample | null;
+  droneLatestFootprint: DroneFootprintPolygon | null;
+  droneFlightPath: DroneTelemetrySample[];
+  droneRawBoxes: FrameAnomalyBox[];
+  droneTracks: MultiFrameTrackCandidate[];
+  droneInspectedTrackIds: Set<string>;
   clues: MissionClueRecord[];
   lastTdoa: TdoaSolution | null;
   lastSyncPulseUnixMs: number | null;
@@ -198,6 +243,7 @@ export interface MissionStateSnapshot {
   familiarVoiceConsentRecorded: boolean;
   relayDeployed: boolean;
   relaySummary: MissionRelaySummary | null;
+  droneStream: DroneStreamState;
   clues: MissionClueRecord[];
   ledger: MissionLedgerEntry[];
   latestReceipts: GeminiRuntimeReceipt[];
@@ -400,8 +446,13 @@ export class MissionManager {
   recordReceipt(missionId: string, receipt: GeminiRuntimeReceipt): void {
     const m = this.missions.get(missionId);
     if (!m) return;
-    m.latestReceipts.unshift({ ...receipt });
-    m.latestReceipts = m.latestReceipts.slice(0, MAX_RECEIPTS);
+    const existingIdx = m.latestReceipts.findIndex((r) => r.requestId === receipt.requestId);
+    if (existingIdx >= 0) {
+      m.latestReceipts[existingIdx] = { ...receipt };
+    } else {
+      m.latestReceipts.unshift({ ...receipt });
+      m.latestReceipts = m.latestReceipts.slice(0, MAX_RECEIPTS);
+    }
     m.lastAccessUnixMs = Date.now();
   }
 
@@ -520,6 +571,7 @@ export class MissionManager {
 
     const subjectBrief = preset.scenarioBrief;
     const ambiguities = extractGroundedWitnessAmbiguities(subjectBrief);
+    const droneFlightPath = generateOptimalDroneCorridorPath(terrain, twin.poaGrid);
     const now = Date.now();
 
     const record: LiveMissionRecord = {
@@ -553,6 +605,17 @@ export class MissionManager {
       robustRelayResult: null,
       relaySummary: null,
       relayDeployed: false,
+      droneActive: false,
+      droneIsSimulatedFlight: false,
+      droneFramesParsed: 0,
+      droneGlareRejected: 0,
+      droneClearedAreaKm2: 0,
+      droneLatestTelemetry: null,
+      droneLatestFootprint: null,
+      droneFlightPath,
+      droneRawBoxes: [],
+      droneTracks: [],
+      droneInspectedTrackIds: new Set(),
       clues: [],
       lastTdoa: null,
       lastSyncPulseUnixMs: null,
@@ -1132,12 +1195,24 @@ export class MissionManager {
   }
 
   /**
-   * Computes single-scenario OR minimax-robust multi-scenario Starlink Mini Ridge Relay placement.
+   * Computes single-scenario OR minimax-robust multi-scenario Starlink Mini Ridge Relay placement
+   * using explicit, hardware-honest RF range profiles (`starlink_wifi` 45m, `starlink_outdoor_ap`
+   * 500m, or `starlink_lora_vhf` 4000m).
    * CRITICAL (Attack §4): NEVER sets `m.relayDeployed = true` here; requires explicit `/relay/confirm`.
    */
-  optimizeStarlinkRidgeRelay(missionId: string): RelayOptimizeResponse {
+  optimizeStarlinkRidgeRelay(
+    missionId: string,
+    hardwareProfile: RelayHardwareProfileId = "starlink_lora_vhf"
+  ): RelayOptimizeResponse {
     const m = this.getMission(missionId);
     if (!m) throw new HttpStatusError(404, "Mission not found");
+
+    if (!(hardwareProfile in RELAY_HARDWARE_PROFILES)) {
+      throw new HttpStatusError(
+        400,
+        'hardwareProfile must be one of "starlink_wifi", "starlink_outdoor_ap", or "starlink_lora_vhf".'
+      );
+    }
 
     const expectedCells = m.terrain.cols * m.terrain.rows;
     const competingQuestion = m.counterfactual?.questions.find((q) => q.branches.length >= 2);
@@ -1154,6 +1229,7 @@ export class MissionManager {
         terrain: m.terrain,
         scenarioPoaGrids,
         existingTowers: m.towers,
+        hardwareProfile,
         candidateCount: 10,
       });
       m.robustRelayResult = robust;
@@ -1175,6 +1251,9 @@ export class MissionManager {
       m.relaySummary = {
         status: robust.status,
         isRobustMultiScenario: true,
+        hardwareProfile: robust.hardwareProfile,
+        hardwareLabel: robust.hardwareLabel,
+        maxRangeMeters: robust.maxRangeMeters,
         baselineCoveragePct,
         optimizedCoveragePct,
         gainPct,
@@ -1191,8 +1270,8 @@ export class MissionManager {
             : "Ridge Relay Analysis: No Positive Minimax Gain",
         detail:
           robust.status === "recommended"
-            ? `Candidate ridge (${recommendedPoint.eastMeters}m E, ${recommendedPoint.northMeters}m N, elev ${recommendedElevMeters}m) across ${scenarioPoaGrids.length} witness branches: mean ${baselineCoveragePct.toFixed(0)}% → ${optimizedCoveragePct.toFixed(0)}% (awaiting commander confirmation).`
-            : `No reachable ridge improved worst-case RF coverage across all ${scenarioPoaGrids.length} witness branches; relay not deployed.`,
+            ? `${robust.hardwareLabel} (${robust.maxRangeMeters}m LOS) at (${recommendedPoint.eastMeters}m E, ${recommendedPoint.northMeters}m N, elev ${recommendedElevMeters}m) across ${scenarioPoaGrids.length} witness branches: mean ${baselineCoveragePct.toFixed(0)}% → ${optimizedCoveragePct.toFixed(0)}% (awaiting commander confirmation).`
+            : `${robust.hardwareLabel} (${robust.maxRangeMeters}m LOS): no reachable ridge improved worst-case RF coverage across all ${scenarioPoaGrids.length} witness branches; relay not deployed.`,
         severity: robust.status === "recommended" ? "info" : "warning",
       });
 
@@ -1200,6 +1279,9 @@ export class MissionManager {
       return {
         status: robust.status,
         isRobustMultiScenario: true,
+        hardwareProfile: robust.hardwareProfile,
+        hardwareLabel: robust.hardwareLabel,
+        maxRangeMeters: robust.maxRangeMeters,
         baselineCoverageFractionOfPoa: Math.round((avgBasePct / 100) * 1000) / 1000,
         optimizedCoverageFractionOfPoa: Math.round((avgOptPct / 100) * 1000) / 1000,
         poaCoverageGainPercent: gainPct,
@@ -1217,6 +1299,7 @@ export class MissionManager {
       terrain: m.terrain,
       poaGrid: m.twin.poaGrid,
       existingTowers: m.towers,
+      hardwareProfile,
       candidateCount: 10,
     });
     const hasGain = result.poaCoverageGainPercent > 0;
@@ -1231,6 +1314,9 @@ export class MissionManager {
     m.relaySummary = {
       status,
       isRobustMultiScenario: false,
+      hardwareProfile: result.hardwareProfile,
+      hardwareLabel: result.hardwareLabel,
+      maxRangeMeters: result.maxRangeMeters,
       baselineCoveragePct,
       optimizedCoveragePct,
       gainPct,
@@ -1242,11 +1328,11 @@ export class MissionManager {
     this.pushTimeline(m, {
       kind: "relay",
       title: hasGain
-        ? `Starlink Ridge Relay Recommended (+${gainPct.toFixed(1)}% Active POA)`
+        ? `Ridge Relay Recommended (+${gainPct.toFixed(1)}% Active POA)`
         : "Ridge Relay Analysis: No Positive RF Gain",
       detail: hasGain
-        ? `Recommended ridge (${result.recommendedRelayPoint.eastMeters}m E, ${result.recommendedRelayPoint.northMeters}m N, elev ${result.recommendedRelayElevMeters}m): active POA coverage ${baselineCoveragePct.toFixed(0)}% → ${optimizedCoveragePct.toFixed(0)}% (awaiting commander confirmation).`
-        : "Existing towers already match or exceed reachable ridge candidates; relay not deployed.",
+        ? `${result.hardwareLabel} (${result.maxRangeMeters}m LOS) at (${result.recommendedRelayPoint.eastMeters}m E, ${result.recommendedRelayPoint.northMeters}m N, elev ${result.recommendedRelayElevMeters}m): active POA coverage ${baselineCoveragePct.toFixed(0)}% → ${optimizedCoveragePct.toFixed(0)}% (awaiting commander confirmation).`
+        : `${result.hardwareLabel} (${result.maxRangeMeters}m LOS): existing towers already match or exceed reachable ridge candidates; relay not deployed.`,
       severity: hasGain ? "info" : "warning",
     });
 
@@ -1254,6 +1340,9 @@ export class MissionManager {
     return {
       status,
       isRobustMultiScenario: false,
+      hardwareProfile: result.hardwareProfile,
+      hardwareLabel: result.hardwareLabel,
+      maxRangeMeters: result.maxRangeMeters,
       baselineCoverageFractionOfPoa: result.baselineCoverageFractionOfPoa,
       optimizedCoverageFractionOfPoa: result.optimizedCoverageFractionOfPoa,
       poaCoverageGainPercent: gainPct,
@@ -1281,13 +1370,461 @@ export class MissionManager {
 
     this.pushTimeline(m, {
       kind: "relay",
-      title: "Commander Confirmed Starlink Ridge Relay Deployment",
-      detail: `Confirmed ridge relay at (${m.relaySummary.recommendedPoint.eastMeters}m E, ${m.relaySummary.recommendedPoint.northMeters}m N, elev ${m.relaySummary.recommendedElevMeters}m) — live RF shadow map updated.`,
+      title: `Commander Confirmed ${m.relaySummary.hardwareLabel}`,
+      detail: `Confirmed ${m.relaySummary.hardwareLabel} (${m.relaySummary.maxRangeMeters}m LOS) at (${m.relaySummary.recommendedPoint.eastMeters}m E, ${m.relaySummary.recommendedPoint.northMeters}m N, elev ${m.relaySummary.recommendedElevMeters}m) — live RF shadow map updated.`,
       severity: "success",
     });
 
     this.broadcast(missionId);
     return m;
+  }
+
+  /**
+   * Ingests a single live or simulated drone video frame with camera telemetry and optional
+   * frame-level color/contrast anomaly boxes:
+   * - Projects the exact 4-corner ground footprint and applies canopy-attenuated aerial erasure
+   * - Clusters detections across frames (rejecting single-frame glare with 0 API calls)
+   * - Routes persistent tracks (`frameHits >= 2`) to `gemini.inspectDroneFrameCrop`
+   */
+  async ingestDroneFrame(
+    missionId: string,
+    payload: {
+      telemetry: DroneTelemetrySample;
+      anomalies?: IncomingFrameAnomalyBox[];
+      isSimulatedFlight?: boolean;
+      eraseEmptyFootprint?: boolean;
+      resetStream?: boolean;
+    },
+    gemini: GeminiSarService
+  ): Promise<{
+    footprint: DroneFootprintPolygon;
+    tracks: MultiFrameTrackCandidate[];
+    singleFrameGlareRejected: number;
+    state: MissionStateSnapshot;
+  }> {
+    const m = this.getMission(missionId);
+    if (!m) throw new HttpStatusError(404, "Mission not found");
+
+    const rawTel = payload?.telemetry;
+    if (
+      !rawTel ||
+      !rawTel.position ||
+      typeof rawTel.position.eastMeters !== "number" ||
+      !Number.isFinite(rawTel.position.eastMeters) ||
+      typeof rawTel.position.northMeters !== "number" ||
+      !Number.isFinite(rawTel.position.northMeters) ||
+      typeof rawTel.altitudeAglMeters !== "number" ||
+      !Number.isFinite(rawTel.altitudeAglMeters) ||
+      rawTel.altitudeAglMeters <= 0 ||
+      rawTel.altitudeAglMeters > 5000
+    ) {
+      throw new HttpStatusError(
+        400,
+        "telemetry must contain finite position (eastMeters, northMeters) and positive altitudeAglMeters (<= 5000m)."
+      );
+    }
+
+    if (
+      (rawTel.timeSec !== undefined &&
+        (typeof rawTel.timeSec !== "number" || !Number.isFinite(rawTel.timeSec))) ||
+      (rawTel.headingDeg !== undefined &&
+        (typeof rawTel.headingDeg !== "number" || !Number.isFinite(rawTel.headingDeg))) ||
+      (rawTel.gimbalPitchDeg !== undefined &&
+        (typeof rawTel.gimbalPitchDeg !== "number" || !Number.isFinite(rawTel.gimbalPitchDeg))) ||
+      (rawTel.fovHorizontalDeg !== undefined &&
+        (typeof rawTel.fovHorizontalDeg !== "number" ||
+          !Number.isFinite(rawTel.fovHorizontalDeg) ||
+          rawTel.fovHorizontalDeg <= 0 ||
+          rawTel.fovHorizontalDeg >= 180)) ||
+      (rawTel.fovVerticalDeg !== undefined &&
+        (typeof rawTel.fovVerticalDeg !== "number" ||
+          !Number.isFinite(rawTel.fovVerticalDeg) ||
+          rawTel.fovVerticalDeg <= 0 ||
+          rawTel.fovVerticalDeg >= 180)) ||
+      (rawTel.latDeg !== undefined &&
+        (typeof rawTel.latDeg !== "number" || !Number.isFinite(rawTel.latDeg))) ||
+      (rawTel.lonDeg !== undefined &&
+        (typeof rawTel.lonDeg !== "number" || !Number.isFinite(rawTel.lonDeg)))
+    ) {
+      throw new HttpStatusError(
+        400,
+        "telemetry timing, orientation, FOV, and optional geo fields must be finite numbers."
+      );
+    }
+
+    if (payload.resetStream) {
+      m.droneFramesParsed = 0;
+      m.droneRawBoxes = [];
+      m.droneTracks = [];
+      m.droneInspectedTrackIds.clear();
+      m.droneGlareRejected = 0;
+      m.droneClearedAreaKm2 = 0;
+      m.droneLatestTelemetry = null;
+      m.droneLatestFootprint = null;
+    }
+
+    const isSim = Boolean(payload.isSimulatedFlight);
+    const telemetry: DroneTelemetrySample = {
+      timeSec: rawTel.timeSec ?? m.droneFramesParsed * 0.5,
+      position: {
+        eastMeters: rawTel.position.eastMeters,
+        northMeters: rawTel.position.northMeters,
+      },
+      altitudeAglMeters: rawTel.altitudeAglMeters,
+      headingDeg: rawTel.headingDeg ?? 0,
+      gimbalPitchDeg: rawTel.gimbalPitchDeg ?? -82,
+      fovHorizontalDeg: rawTel.fovHorizontalDeg ?? 78,
+      fovVerticalDeg: rawTel.fovVerticalDeg ?? 50,
+      ...(typeof rawTel.latDeg === "number" ? { latDeg: rawTel.latDeg } : {}),
+      ...(typeof rawTel.lonDeg === "number" ? { lonDeg: rawTel.lonDeg } : {}),
+    };
+
+    const fp = projectCameraFootprint(m.terrain, telemetry);
+    m.droneLatestTelemetry = telemetry;
+    m.droneLatestFootprint = fp;
+    m.droneIsSimulatedFlight = isSim;
+
+    if (payload.eraseEmptyFootprint !== false) {
+      m.twin.applyAerialFootprintErasure(fp);
+      m.droneClearedAreaKm2 += fp.footprintAreaKm2 * (1 - fp.meanCanopyDensity * 0.65);
+    }
+
+    const currentFrameIdx = m.droneFramesParsed + 1;
+    const incomingAnomalies = Array.isArray(payload.anomalies) ? payload.anomalies : [];
+    for (let i = 0; i < incomingAnomalies.length; i++) {
+      const a = incomingAnomalies[i];
+      if (
+        !a ||
+        typeof a.imageX !== "number" ||
+        !Number.isFinite(a.imageX) ||
+        a.imageX < 0 ||
+        a.imageX > 1 ||
+        typeof a.imageY !== "number" ||
+        !Number.isFinite(a.imageY) ||
+        a.imageY < 0 ||
+        a.imageY > 1
+      ) {
+        continue;
+      }
+
+      const projectedPoint: LocalPointMeters =
+        a.projectedPoint &&
+        typeof a.projectedPoint.eastMeters === "number" &&
+        Number.isFinite(a.projectedPoint.eastMeters) &&
+        typeof a.projectedPoint.northMeters === "number" &&
+        Number.isFinite(a.projectedPoint.northMeters)
+          ? {
+              eastMeters: a.projectedPoint.eastMeters,
+              northMeters: a.projectedPoint.northMeters,
+            }
+          : projectImagePointToGround(telemetry, a.imageX, a.imageY);
+
+      if (
+        !Number.isFinite(projectedPoint.eastMeters) ||
+        !Number.isFinite(projectedPoint.northMeters)
+      ) {
+        continue;
+      }
+
+      m.droneRawBoxes.push({
+        boxId:
+          typeof a.boxId === "string" && a.boxId.trim().length > 0
+            ? a.boxId.trim().slice(0, 64)
+            : `box-${currentFrameIdx}-${i + 1}`,
+        frameIndex:
+          typeof a.frameIndex === "number" && Number.isFinite(a.frameIndex)
+            ? Math.trunc(a.frameIndex)
+            : currentFrameIdx,
+        timeSec:
+          typeof a.timeSec === "number" && Number.isFinite(a.timeSec)
+            ? a.timeSec
+            : telemetry.timeSec,
+        imageX: a.imageX,
+        imageY: a.imageY,
+        widthNorm:
+          typeof a.widthNorm === "number" && Number.isFinite(a.widthNorm)
+            ? Math.max(0.005, Math.min(1, a.widthNorm))
+            : 0.06,
+        heightNorm:
+          typeof a.heightNorm === "number" && Number.isFinite(a.heightNorm)
+            ? Math.max(0.005, Math.min(1, a.heightNorm))
+            : 0.06,
+        colorContrastScore:
+          typeof a.colorContrastScore === "number" && Number.isFinite(a.colorContrastScore)
+            ? Math.max(0, Math.min(1, a.colorContrastScore))
+            : 0.65,
+        pixelArea:
+          typeof a.pixelArea === "number" && Number.isFinite(a.pixelArea)
+            ? Math.max(1, Math.round(a.pixelArea))
+            : 120,
+        projectedPoint,
+        labelHint:
+          typeof a.labelHint === "string" && a.labelHint.trim().length > 0
+            ? a.labelHint.trim().slice(0, 140)
+            : "High-contrast surface anomaly",
+        ...(typeof a.cropDataUrl === "string" && a.cropDataUrl.trim().length > 0
+          ? { cropDataUrl: a.cropDataUrl.trim() }
+          : {}),
+      });
+    }
+
+    if (m.droneRawBoxes.length > 250) {
+      m.droneRawBoxes = m.droneRawBoxes.slice(-250);
+    }
+
+    const prevTracks = m.droneTracks;
+    const { tracks: clusteredTracks, singleFrameGlareCount } = clusterMultiFrameDetections(
+      m.droneRawBoxes,
+      {
+        clusterRadiusMeters: 34,
+        minFramesForPersistence: 2,
+        isSimulatedFlight: isSim,
+      }
+    );
+
+    const usedPrevIndices = new Set<number>();
+    const matchedPrevByClusterIdx = new Map<number, MultiFrameTrackCandidate>();
+    const usedTrackIds = new Set<string>();
+
+    for (let ci = 0; ci < clusteredTracks.length; ci++) {
+      const cand = clusteredTracks[ci]!;
+      let bestPrevIdx = -1;
+      let bestDist = Infinity;
+      for (let pi = 0; pi < prevTracks.length; pi++) {
+        if (usedPrevIndices.has(pi)) continue;
+        const prev = prevTracks[pi]!;
+        const d = Math.hypot(
+          cand.projectedPoint.eastMeters - prev.projectedPoint.eastMeters,
+          cand.projectedPoint.northMeters - prev.projectedPoint.northMeters
+        );
+        if (d <= 34 && d < bestDist) {
+          bestDist = d;
+          bestPrevIdx = pi;
+        }
+      }
+      if (bestPrevIdx >= 0) {
+        const prev = prevTracks[bestPrevIdx]!;
+        usedPrevIndices.add(bestPrevIdx);
+        matchedPrevByClusterIdx.set(ci, prev);
+        usedTrackIds.add(prev.trackId);
+      }
+    }
+
+    let nextTrackNum = 1;
+    const allocateTrackId = (): string => {
+      while (true) {
+        const id = `trk-${String(nextTrackNum).padStart(2, "0")}`;
+        nextTrackNum += 1;
+        if (!usedTrackIds.has(id)) {
+          usedTrackIds.add(id);
+          return id;
+        }
+      }
+    };
+
+    const mergedTracks: MultiFrameTrackCandidate[] = [];
+    for (let ci = 0; ci < clusteredTracks.length; ci++) {
+      const raw = clusteredTracks[ci]!;
+      const prev = matchedPrevByClusterIdx.get(ci);
+      const trackId = prev ? prev.trackId : allocateTrackId();
+      const track: MultiFrameTrackCandidate = {
+        ...raw,
+        trackId,
+        isSimulatedFlight: isSim,
+      };
+
+      if (prev) {
+        const wasInspected =
+          m.droneInspectedTrackIds.has(prev.trackId) ||
+          prev.receipt !== undefined ||
+          prev.disposition === "accepted" ||
+          prev.disposition === "retracted";
+        if (wasInspected) {
+          track.geminiVerified = prev.geminiVerified;
+          track.decisionAuthenticityNoul = prev.decisionAuthenticityNoul;
+          track.disposition = prev.disposition;
+          track.visualEvidence = prev.visualEvidence;
+          track.receipt = prev.receipt;
+        }
+      }
+
+      const hasNewCrop =
+        Boolean(track.latestCropDataUrl) && track.latestCropDataUrl !== prev?.latestCropDataUrl;
+      const needsInspection =
+        track.frameHits >= 2 &&
+        track.disposition !== "accepted" &&
+        track.disposition !== "retracted" &&
+        (!m.droneInspectedTrackIds.has(track.trackId) || hasNewCrop);
+
+      if (needsInspection) {
+        let bestLabelHint = "High-contrast surface anomaly";
+        let bestBoxScore = -1;
+        for (const box of m.droneRawBoxes) {
+          const d = Math.hypot(
+            box.projectedPoint.eastMeters - track.projectedPoint.eastMeters,
+            box.projectedPoint.northMeters - track.projectedPoint.northMeters
+          );
+          if (d <= 38 && box.colorContrastScore >= bestBoxScore && box.labelHint.trim().length > 0) {
+            bestBoxScore = box.colorContrastScore;
+            bestLabelHint = box.labelHint.trim();
+          }
+        }
+
+        const inspection = await gemini.inspectDroneFrameCrop({
+          subjectBrief: m.subjectBrief,
+          cropDataUrl: track.latestCropDataUrl,
+          labelHint: bestLabelHint,
+          colorContrastScore: track.maxColorScore,
+          frameHits: track.frameHits,
+          elapsedMinutes: m.twin.elapsedMinutes,
+          isSimulatedFlight: isSim,
+        });
+
+        this.recordReceipt(missionId, inspection.receipt);
+        track.geminiVerified = inspection.verifiedSubjectAnomaly;
+        track.decisionAuthenticityNoul = inspection.decisionAuthenticityNoul;
+        track.disposition = inspection.disposition;
+        track.visualEvidence = inspection.visualEvidence;
+        track.receipt = inspection.receipt;
+        track.isSimulatedFlight = isSim;
+        m.droneInspectedTrackIds.add(track.trackId);
+
+        this.pushTimeline(m, {
+          kind: "drone",
+          title: inspection.verifiedSubjectAnomaly
+            ? `Aerial Track ${track.trackId} Verified (${Math.round(inspection.decisionAuthenticityNoul * 100)}%)`
+            : inspection.disposition === "uncertain_preview"
+              ? `Aerial Track ${track.trackId} Held for Review (${Math.round(inspection.decisionAuthenticityNoul * 100)}%)`
+              : `Aerial Track ${track.trackId} Quarantined (${Math.round(inspection.decisionAuthenticityNoul * 100)}%)`,
+          detail: `${isSim ? "[SIM FLIGHT] " : ""}${track.frameHits} frames @ (${Math.round(track.projectedPoint.eastMeters)}m E, ${Math.round(track.projectedPoint.northMeters)}m N) · ${inspection.visualEvidence}`,
+          severity: inspection.verifiedSubjectAnomaly
+            ? "success"
+            : inspection.disposition === "uncertain_preview"
+              ? "info"
+              : "warning",
+        });
+      }
+
+      mergedTracks.push(track);
+    }
+
+    m.droneTracks = mergedTracks;
+    m.droneGlareRejected = singleFrameGlareCount;
+    m.droneFramesParsed += 1;
+    m.droneActive = true;
+
+    this.broadcast(missionId);
+    return {
+      footprint: fp,
+      tracks: m.droneTracks,
+      singleFrameGlareRejected: singleFrameGlareCount,
+      state: this.serializeState(m),
+    };
+  }
+
+  /**
+   * Commits a commander-approved persistent drone track into the active POA posterior via
+   * `applyEvaluatedClue` and the reversible `MissionEventLedger` (so it can also be retracted).
+   */
+  acceptDroneTrack(
+    missionId: string,
+    trackId: string
+  ): {
+    track: MultiFrameTrackCandidate;
+    eventId?: string;
+    firewall?: ClueFirewallResult;
+    state: MissionStateSnapshot;
+  } {
+    const m = this.getMission(missionId);
+    if (!m) throw new HttpStatusError(404, "Mission not found");
+
+    const normalizedId = typeof trackId === "string" ? trackId.trim() : "";
+    if (!normalizedId) {
+      throw new HttpStatusError(400, "trackId is required.");
+    }
+
+    const track = m.droneTracks.find((t) => t.trackId === normalizedId);
+    if (!track) {
+      throw new HttpStatusError(404, `Drone track "${normalizedId}" not found.`);
+    }
+
+    if (track.disposition === "accepted") {
+      return { track, state: this.serializeState(m) };
+    }
+
+    const rawScore =
+      typeof track.decisionAuthenticityNoul === "number" &&
+      Number.isFinite(track.decisionAuthenticityNoul)
+        ? track.decisionAuthenticityNoul
+        : Math.max(0.62, Math.min(0.88, track.maxColorScore));
+    const committedScore = Math.max(0.62, Math.min(0.95, rawScore));
+
+    const receiptForClue: GeminiRuntimeReceipt | undefined = track.receipt
+      ? { ...track.receipt, approvalStatus: "approved" }
+      : undefined;
+
+    const applied = this.applyEvaluatedClue(missionId, {
+      assessment: {
+        clueId: `drone-${track.trackId}`,
+        location: {
+          eastMeters: track.projectedPoint.eastMeters,
+          northMeters: track.projectedPoint.northMeters,
+        },
+        description: `${track.isSimulatedFlight ? "[SIM FLIGHT] " : ""}Aerial track ${track.trackId} (${track.frameHits} frames): ${track.visualEvidence}`,
+        matchesSubjectNoul: committedScore,
+        freshnessValidNoul: Math.max(0.75, committedScore),
+        notDecoyNoul: committedScore,
+        influenceRadiusMeters: 210,
+        timestampUnixMs: Date.now(),
+      },
+      geminiLive: Boolean(track.receipt?.geminiLive),
+      receipt: receiptForClue,
+      source: "drone_stream",
+    });
+
+    let finalFirewall = applied.firewall;
+    if (applied.firewall.disposition === "uncertain_preview") {
+      const promoted = this.acceptPendingClue(missionId, applied.eventId);
+      finalFirewall = promoted.firewall;
+    }
+
+    track.disposition = "accepted";
+    if (track.receipt) {
+      track.receipt = { ...track.receipt, approvalStatus: "approved" };
+      this.updateReceiptStatus(m, track.receipt.requestId, "approved");
+    }
+
+    this.broadcast(missionId);
+    return {
+      track,
+      eventId: applied.eventId,
+      firewall: finalFirewall,
+      state: this.serializeState(m),
+    };
+  }
+
+  /**
+   * Recomputes the optimal open-terrain POA-weighted drone corridor flight plan and
+   * returns the current open-sky vs. dense-canopy multi-modal search allocation split.
+   */
+  getDroneFlightPlan(missionId: string): {
+    flightPath: DroneTelemetrySample[];
+    multiModalSplit: MultiModalAllocationSummary;
+  } {
+    const m = this.getMission(missionId);
+    if (!m) throw new HttpStatusError(404, "Mission not found");
+
+    m.droneFlightPath = generateOptimalDroneCorridorPath(m.terrain, m.twin.poaGrid);
+    const multiModalSplit = computeMultiModalCanopySplit(
+      m.terrain,
+      m.twin.poaGrid,
+      m.droneClearedAreaKm2
+    );
+
+    return {
+      flightPath: m.droneFlightPath,
+      multiModalSplit,
+    };
   }
 
   /**
@@ -1716,6 +2253,16 @@ export class MissionManager {
           c.receipt = { ...c.receipt, approvalStatus: "retracted" };
           this.updateReceiptStatus(m, c.receipt.requestId, "retracted");
         }
+        if (c.assessment.clueId.startsWith("drone-")) {
+          const tid = c.assessment.clueId.slice("drone-".length);
+          const dTrack = m.droneTracks.find((t) => t.trackId === tid);
+          if (dTrack) {
+            dTrack.disposition = "retracted";
+            if (dTrack.receipt) {
+              dTrack.receipt = { ...dTrack.receipt, approvalStatus: "retracted" };
+            }
+          }
+        }
       }
     }
 
@@ -2032,6 +2579,22 @@ export class MissionManager {
       familiarVoiceConsentRecorded: m.familiarVoiceConsentRecorded,
       relayDeployed: m.relayDeployed,
       relaySummary: m.relaySummary,
+      droneStream: {
+        active: m.droneActive,
+        isSimulatedFlight: m.droneIsSimulatedFlight,
+        framesParsed: m.droneFramesParsed,
+        singleFrameGlareRejected: m.droneGlareRejected,
+        aerialClearedAreaKm2: m.droneClearedAreaKm2,
+        latestTelemetry: m.droneLatestTelemetry,
+        latestFootprint: m.droneLatestFootprint,
+        flightPath: m.droneFlightPath,
+        tracks: m.droneTracks,
+        multiModalSplit: computeMultiModalCanopySplit(
+          m.terrain,
+          m.twin.poaGrid,
+          m.droneClearedAreaKm2
+        ),
+      },
       clues: m.clues.map((c) => ({
         ...c,
         retracted: Boolean(c.retracted || retractedIds.has(c.eventId)),

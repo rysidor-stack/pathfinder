@@ -1111,6 +1111,331 @@ async function main(): Promise<void> {
       );
       assertConservationFinite(retractRes.json.state.conservation, "retracted.conservation");
     });
+
+    // 4.10: Drone Frame Multi-Frame Glare Rejection -> Persistent Track Lock -> Accept Updates Active POA
+    await runGate(
+      "Gate 4.10 — POST /drone-frame rejects 1-frame glare, locks 2-frame track with conserved POA, and /drone-tracks/:trackId/accept updates active POA",
+      async () => {
+        const created = await httpJson<{
+          id: string;
+          hotspots: Array<{ point: { eastMeters: number; northMeters: number } }>;
+          grid: { poaGrid: number[] };
+        }>("POST", "/api/missions", {});
+        assert.equal(created.status, 200, `Create mission failed: ${JSON.stringify(created.json)}`);
+        const missionId = created.json.id;
+        const anchor = created.json.hotspots[0]!.point;
+
+        type TrackItem = {
+          trackId: string;
+          frameHits: number;
+          disposition?: string;
+        };
+        type DroneFramePayload = {
+          singleFrameGlareRejected?: number;
+          singleFrameGlareCount?: number;
+          tracks?: TrackItem[];
+          conservation?: Record<string, unknown>;
+          droneStream?: {
+            singleFrameGlareRejected?: number;
+            tracks?: TrackItem[];
+          };
+          state?: {
+            grid: { poaGrid: number[] };
+            conservation: Record<string, unknown>;
+            droneStream?: {
+              singleFrameGlareRejected?: number;
+              tracks?: TrackItem[];
+            };
+          };
+        };
+
+        const box1 = {
+          boxId: "gate410-box-1",
+          frameIndex: 1,
+          timeSec: 1.0,
+          imageX: 0.5,
+          imageY: 0.5,
+          widthNorm: 0.04,
+          heightNorm: 0.04,
+          colorContrastScore: 0.9,
+          pixelArea: 420,
+          projectedPoint: { eastMeters: anchor.eastMeters, northMeters: anchor.northMeters },
+          labelHint: "high-contrast bright orange jacket anomaly",
+        };
+        const frame1 = await httpJson<DroneFramePayload>(
+          "POST",
+          `/api/missions/${encodeURIComponent(missionId)}/drone-frame`,
+          {
+            frameIndex: 1,
+            isSimulatedFlight: false,
+            telemetry: {
+              timeSec: 1.0,
+              position: { eastMeters: anchor.eastMeters, northMeters: anchor.northMeters },
+              altitudeAglMeters: 65,
+              headingDeg: 180,
+              gimbalPitchDeg: -90,
+              fovHorizontalDeg: 78,
+              fovVerticalDeg: 50,
+            },
+            anomalies: [box1],
+            boxes: [box1],
+          }
+        );
+
+        assert.equal(frame1.status, 200, `Frame 1 /drone-frame failed: ${JSON.stringify(frame1.json)}`);
+        const glare1 =
+          frame1.json.singleFrameGlareRejected ??
+          frame1.json.singleFrameGlareCount ??
+          frame1.json.droneStream?.singleFrameGlareRejected ??
+          frame1.json.state?.droneStream?.singleFrameGlareRejected;
+        assert.ok(
+          typeof glare1 === "number" && glare1 >= 1,
+          `Expected singleFrameGlareRejected >= 1 after 1-frame anomaly, got ${JSON.stringify(frame1.json)}`
+        );
+        const cons1 = frame1.json.state?.conservation ?? frame1.json.conservation;
+        assert.ok(cons1, "Expected conservation audit on frame 1 response");
+        assertConservationFinite(cons1, "droneFrame1.conservation");
+
+        const spot2 = {
+          eastMeters: anchor.eastMeters + 4,
+          northMeters: anchor.northMeters - 3,
+        };
+        const box2 = {
+          boxId: "gate410-box-2",
+          frameIndex: 2,
+          timeSec: 2.0,
+          imageX: 0.5,
+          imageY: 0.5,
+          widthNorm: 0.04,
+          heightNorm: 0.04,
+          colorContrastScore: 0.91,
+          pixelArea: 440,
+          projectedPoint: spot2,
+          labelHint: "high-contrast bright orange jacket anomaly",
+        };
+        const frame2 = await httpJson<DroneFramePayload>(
+          "POST",
+          `/api/missions/${encodeURIComponent(missionId)}/drone-frame`,
+          {
+            frameIndex: 2,
+            isSimulatedFlight: false,
+            telemetry: {
+              timeSec: 2.0,
+              position: spot2,
+              altitudeAglMeters: 65,
+              headingDeg: 180,
+              gimbalPitchDeg: -90,
+              fovHorizontalDeg: 78,
+              fovVerticalDeg: 50,
+            },
+            anomalies: [box2],
+            boxes: [box2],
+          }
+        );
+
+        assert.equal(frame2.status, 200, `Frame 2 /drone-frame failed: ${JSON.stringify(frame2.json)}`);
+        const tracks2 =
+          frame2.json.tracks ??
+          frame2.json.droneStream?.tracks ??
+          frame2.json.state?.droneStream?.tracks ??
+          [];
+        const persistentTrack = tracks2.find(
+          (t) => typeof t.frameHits === "number" && t.frameHits >= 2
+        );
+        assert.ok(
+          persistentTrack && typeof persistentTrack.trackId === "string" && persistentTrack.trackId.length > 0,
+          `Expected persistent track with frameHits >= 2 after 2nd frame at same spot, got ${JSON.stringify(tracks2)}`
+        );
+        const cons2 = frame2.json.state?.conservation ?? frame2.json.conservation;
+        assert.ok(cons2, "Expected conservation audit on frame 2 response");
+        assertConservationFinite(cons2, "droneFrame2.conservation");
+
+        const stateBeforeAccept =
+          frame2.json.state ??
+          (
+            await httpJson<{
+              grid: { poaGrid: number[] };
+              conservation: Record<string, unknown>;
+            }>("GET", `/api/missions/${encodeURIComponent(missionId)}/state`)
+          ).json;
+        const poaBeforeAccept = stateBeforeAccept.grid.poaGrid;
+        assertAllFiniteNonNullNumbers(poaBeforeAccept, "droneFrame2.poaGrid");
+
+        const acceptRes = await httpJson<{
+          track?: TrackItem;
+          state?: {
+            grid: { poaGrid: number[] };
+            conservation: Record<string, unknown>;
+            droneStream?: { tracks?: TrackItem[] };
+          };
+        }>(
+          "POST",
+          `/api/missions/${encodeURIComponent(missionId)}/drone-tracks/${encodeURIComponent(persistentTrack.trackId)}/accept`,
+          {}
+        );
+
+        assert.equal(
+          acceptRes.status,
+          200,
+          `Accept persistent drone track failed: ${JSON.stringify(acceptRes.json)}`
+        );
+
+        const stateAfterAccept =
+          acceptRes.json.state ??
+          (
+            await httpJson<{
+              grid: { poaGrid: number[] };
+              conservation: Record<string, unknown>;
+              droneStream?: { tracks?: TrackItem[] };
+            }>("GET", `/api/missions/${encodeURIComponent(missionId)}/state`)
+          ).json;
+
+        assertConservationFinite(stateAfterAccept.conservation, "droneTrackAccept.conservation");
+        assertAllFiniteNonNullNumbers(stateAfterAccept.grid.poaGrid, "droneTrackAccept.poaGrid");
+
+        const acceptShift = maxAbsGridDiff(poaBeforeAccept, stateAfterAccept.grid.poaGrid);
+        assert.ok(
+          acceptShift > 1e-5,
+          `Accepting persistent drone track must update active POA cleanly, got maxAbsGridDiff=${acceptShift}`
+        );
+      }
+    );
+
+    // 4.11: Hardware-Honest Relay Profiles (starlink_wifi 45m vs starlink_lora_vhf 4000m, relayDeployed === false)
+    await runGate(
+      "Gate 4.11 — POST /relay/optimize enforces honest maxRangeMeters (45m vs 4000m) and relayDeployed=false",
+      async () => {
+        const created = await httpJson<{ id: string; relayDeployed: boolean }>(
+          "POST",
+          "/api/missions",
+          { presetId: "henry_coe" }
+        );
+        assert.equal(created.status, 200);
+        const missionId = created.json.id;
+
+        type RelayProfileResponse = {
+          relay: {
+            status: string;
+            hardwareProfile?: string;
+            maxRangeMeters?: number;
+            optimizedCoverageFractionOfPoa?: number;
+            relayDeployed: boolean;
+          };
+          state: {
+            relayDeployed: boolean;
+            relaySummary?: {
+              hardwareProfile?: string;
+              maxRangeMeters?: number;
+            } | null;
+          };
+        };
+
+        const wifiOpt = await httpJson<RelayProfileResponse>(
+          "POST",
+          `/api/missions/${encodeURIComponent(missionId)}/relay/optimize`,
+          { hardwareProfile: "starlink_wifi" }
+        );
+        assert.equal(wifiOpt.status, 200, `starlink_wifi optimize failed: ${JSON.stringify(wifiOpt.json)}`);
+        const wifiRange =
+          wifiOpt.json.relay.maxRangeMeters ?? wifiOpt.json.state.relaySummary?.maxRangeMeters;
+        assert.equal(
+          wifiRange,
+          45,
+          `Expected starlink_wifi maxRangeMeters === 45, got ${String(wifiRange)}`
+        );
+        if (wifiOpt.json.relay.hardwareProfile !== undefined) {
+          assert.equal(wifiOpt.json.relay.hardwareProfile, "starlink_wifi");
+        }
+        assert.equal(wifiOpt.json.relay.relayDeployed, false, "starlink_wifi relay.relayDeployed must be false");
+        assert.equal(wifiOpt.json.state.relayDeployed, false, "starlink_wifi state.relayDeployed must be false");
+
+        const loraOpt = await httpJson<RelayProfileResponse>(
+          "POST",
+          `/api/missions/${encodeURIComponent(missionId)}/relay/optimize`,
+          { hardwareProfile: "starlink_lora_vhf" }
+        );
+        assert.equal(loraOpt.status, 200, `starlink_lora_vhf optimize failed: ${JSON.stringify(loraOpt.json)}`);
+        const loraRange =
+          loraOpt.json.relay.maxRangeMeters ?? loraOpt.json.state.relaySummary?.maxRangeMeters;
+        assert.equal(
+          loraRange,
+          4000,
+          `Expected starlink_lora_vhf maxRangeMeters === 4000, got ${String(loraRange)}`
+        );
+        if (loraOpt.json.relay.hardwareProfile !== undefined) {
+          assert.equal(loraOpt.json.relay.hardwareProfile, "starlink_lora_vhf");
+        }
+        assert.equal(loraOpt.json.relay.relayDeployed, false, "starlink_lora_vhf relay.relayDeployed must be false");
+        assert.equal(loraOpt.json.state.relayDeployed, false, "starlink_lora_vhf state.relayDeployed must be false");
+
+        if (
+          typeof wifiOpt.json.relay.optimizedCoverageFractionOfPoa === "number" &&
+          typeof loraOpt.json.relay.optimizedCoverageFractionOfPoa === "number"
+        ) {
+          assert.ok(
+            wifiOpt.json.relay.optimizedCoverageFractionOfPoa <=
+              loraOpt.json.relay.optimizedCoverageFractionOfPoa,
+            `Expected starlink_wifi coverage (${wifiOpt.json.relay.optimizedCoverageFractionOfPoa}) <= starlink_lora_vhf coverage (${loraOpt.json.relay.optimizedCoverageFractionOfPoa})`
+          );
+        }
+      }
+    );
+
+    // 4.12: GET /api/geocode?q=37.185,-121.547 returns valid finite coordinates
+    await runGate(
+      "Gate 4.12 — GET /api/geocode?q=37.185,-121.547 returns valid finite coordinates without failing",
+      async () => {
+        const geoRes = await httpJson<Record<string, unknown>>(
+          "GET",
+          "/api/geocode?q=37.185,-121.547"
+        );
+        assert.equal(geoRes.status, 200, `GET /api/geocode failed: ${JSON.stringify(geoRes.json)}`);
+
+        const pickFinite = (obj: Record<string, unknown>, keys: string[]): number | undefined => {
+          for (const k of keys) {
+            const v = obj[k];
+            if (typeof v === "number" && Number.isFinite(v)) return v;
+          }
+          return undefined;
+        };
+
+        const body = geoRes.json;
+        let candidate: Record<string, unknown> = body;
+        for (const listKey of ["results", "candidates", "locations"]) {
+          const list = body[listKey];
+          if (Array.isArray(list)) {
+            assert.ok(
+              list.length >= 1,
+              `Expected non-empty ${listKey} array from /api/geocode, got ${JSON.stringify(body)}`
+            );
+            const first = list[0];
+            if (first && typeof first === "object" && !Array.isArray(first)) {
+              candidate = first as Record<string, unknown>;
+            }
+            break;
+          }
+        }
+        if (candidate.origin && typeof candidate.origin === "object" && !Array.isArray(candidate.origin)) {
+          candidate = candidate.origin as Record<string, unknown>;
+        }
+
+        const lat = pickFinite(candidate, ["latDeg", "lat", "latitude"]);
+        const lon = pickFinite(candidate, ["lonDeg", "lon", "lng", "longitude"]);
+
+        assert.ok(
+          typeof lat === "number" && Number.isFinite(lat) && lat >= -90 && lat <= 90,
+          `Expected finite latitude near 37.185, got ${JSON.stringify(geoRes.json)}`
+        );
+        assert.ok(
+          typeof lon === "number" && Number.isFinite(lon) && lon >= -180 && lon <= 180,
+          `Expected finite longitude near -121.547, got ${JSON.stringify(geoRes.json)}`
+        );
+        assert.ok(
+          Math.abs(lat - 37.185) < 0.01 && Math.abs(lon - -121.547) < 0.01,
+          `Geocoded coordinates (${lat}, ${lon}) drifted from (37.185, -121.547)`
+        );
+      }
+    );
   } finally {
     await stopServerByExactPid(serverChild);
   }

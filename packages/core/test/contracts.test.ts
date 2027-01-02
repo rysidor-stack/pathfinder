@@ -4,11 +4,14 @@ import {
   LostPersonDigitalTwin,
   MISSION_PRESETS,
   MissionEventLedger,
+  RELAY_HARDWARE_PROFILES,
   cellIndexToLocalCenter,
+  clusterMultiFrameDetections,
   computeAcousticEnvelope,
   computeCellShadowGrid,
   computeEnvironmentalUrgency,
   computeMinimaxRegretScore,
+  computeMultiModalCanopySplit,
   computeReceivedSoundLevelDb,
   computeSplitAcousticCooperation,
   computeTotalVariationDistance,
@@ -26,11 +29,15 @@ import {
   extractGroundedWitnessAmbiguities,
   fetchTerrariumTerrainGrid,
   findBestCooperativePair,
+  generateOptimalDroneCorridorPath,
   optimizeRidgeRelayPlacement,
   optimizeRobustMinimaxRelay,
   optimizeSwarmAssignments,
+  parseDjiSrtTelemetry,
   pointToCellIndex,
   predictAcousticTravelTimeMs,
+  projectCameraFootprint,
+  projectImagePointToGround,
   rankQuestionByMinimaxRegret,
   raycastTerrainBarrier,
   reconstructMicroPacketPath,
@@ -42,7 +49,9 @@ import {
   solveAcousticTdoa,
   speedOfSoundMps,
   toblerSpeedMps,
+  type DroneTelemetrySample,
   type FieldClueAssessment,
+  type FrameAnomalyBox,
   type LocalPointMeters,
   type SearcherState,
   type SyncAudioDetection,
@@ -1596,5 +1605,422 @@ describe("Contract 13 — PF2 GSM-7 Safe Offline Codec (Attack PF1 & Advocate C)
     const tampered = encoded.packet.replace("West creek", "East creek");
     expect(tampered).not.toBe(encoded.packet);
     expect(() => decodeOfflinePacketV2(tampered)).toThrow(/checksum/i);
+  });
+});
+
+describe("Contract 14 — DJI .SRT Telemetry Parser & Calibrated Pinhole Ground Projection", () => {
+  it("parses multi-block DJI .SRT text into finite local ENU samples with computed compass headings", () => {
+    const origin = { latDeg: 37.1868, lonDeg: -121.5472 };
+    const srtText = [
+      "1",
+      "00:00:00,000 --> 00:00:01,000",
+      '<font size="28">[iso : 100] [shutter : 1/1000.0] [latitude: 37.186800] [longitude: -121.547200] [rel_alt: 65.0 abs_alt: 485.0]</font>',
+      "",
+      "2",
+      "00:00:01,000 --> 00:00:02,000",
+      '<font size="28">[iso : 100] [shutter : 1/1000.0] [latitude: 37.187800] [longitude: -121.547200] [rel_alt: 68.5 abs_alt: 488.5]</font>',
+      "",
+      "3",
+      "00:00:02,000 --> 00:00:03,000",
+      '<font size="28">[iso : 100] [shutter : 1/1000.0] [latitude: 37.187800] [longitude: -121.546000] [rel_alt: 70.0 abs_alt: 490.0]</font>',
+      "",
+      "4",
+      "00:00:03,000 --> 00:00:04,000",
+      '<font size="28">[iso : 100] [shutter : 1/1000.0] [latitude: 37.187800] [longitude: -121.544800] [rel_alt: 72.5 abs_alt: 492.5]</font>',
+    ].join("\n");
+
+    const samples = parseDjiSrtTelemetry(srtText, origin);
+    expect(samples).toHaveLength(4);
+
+    for (const s of samples) {
+      expect(Number.isFinite(s.timeSec)).toBe(true);
+      expect(Number.isFinite(s.position.eastMeters)).toBe(true);
+      expect(Number.isFinite(s.position.northMeters)).toBe(true);
+      expect(Number.isFinite(s.altitudeAglMeters)).toBe(true);
+      expect(Number.isFinite(s.headingDeg)).toBe(true);
+      expect(s.headingDeg).toBeGreaterThanOrEqual(0);
+      expect(s.headingDeg).toBeLessThan(360);
+    }
+
+    // Block 1 sits on origin; block 2 flies due North (~110.6m); blocks 3-4 fly due East (~106m/s)
+    expect(Math.hypot(samples[0]!.position.eastMeters, samples[0]!.position.northMeters)).toBeLessThan(0.1);
+    expect(samples[0]!.altitudeAglMeters).toBeCloseTo(65.0, 4);
+    expect(samples[1]!.position.northMeters).toBeCloseTo(110.574, 1);
+    expect(samples[1]!.altitudeAglMeters).toBeCloseTo(68.5, 4);
+    expect(samples[2]!.position.eastMeters).toBeGreaterThan(100);
+    expect(samples[3]!.position.eastMeters).toBeGreaterThan(samples[2]!.position.eastMeters + 100);
+    expect(samples[3]!.altitudeAglMeters).toBeCloseTo(72.5, 4);
+
+    // Derived headings without explicit yaw: leg 1->2 due North (~0 deg), legs 2->3 and 3->4 due East (~90 deg)
+    const northAngleErr = Math.min(samples[0]!.headingDeg, 360 - samples[0]!.headingDeg);
+    expect(northAngleErr).toBeLessThan(1.0);
+    expect(Math.abs(samples[1]!.headingDeg - 90)).toBeLessThan(1.0);
+    expect(Math.abs(samples[2]!.headingDeg - 90)).toBeLessThan(1.0);
+    expect(Math.abs(samples[3]!.headingDeg - 90)).toBeLessThan(1.0);
+  });
+
+  it("projects nadir optical center (0.5, 0.5) within < 0.1m, scales footprint quadratically with AGL, and clamps shallow -10 deg pitch cleanly", () => {
+    const canyon = createSyntheticCanyonTerrain();
+    const nadirSample: DroneTelemetrySample = {
+      timeSec: 12,
+      position: { eastMeters: -140, northMeters: 235 },
+      altitudeAglMeters: 65,
+      headingDeg: 137,
+      gimbalPitchDeg: -90,
+      fovHorizontalDeg: 78,
+      fovVerticalDeg: 50,
+    };
+
+    const projectedCenter = projectImagePointToGround(nadirSample, 0.5, 0.5);
+    const centerErrMeters = Math.hypot(
+      projectedCenter.eastMeters - nadirSample.position.eastMeters,
+      projectedCenter.northMeters - nadirSample.position.northMeters
+    );
+    expect(centerErrMeters).toBeLessThan(0.1);
+
+    const nadirFp = projectCameraFootprint(canyon, nadirSample);
+    expect(
+      Math.hypot(
+        nadirFp.center.eastMeters - nadirSample.position.eastMeters,
+        nadirFp.center.northMeters - nadirSample.position.northMeters
+      )
+    ).toBeLessThan(0.1);
+
+    // Quadratic area scaling: 2x AGL (50m -> 100m) yields ~4x ground footprint area
+    const fp50 = projectCameraFootprint(canyon, {
+      ...nadirSample,
+      altitudeAglMeters: 50,
+      gimbalPitchDeg: -82,
+    });
+    const fp100 = projectCameraFootprint(canyon, {
+      ...nadirSample,
+      altitudeAglMeters: 100,
+      gimbalPitchDeg: -82,
+    });
+    expect(fp50.footprintAreaKm2).toBeGreaterThan(0);
+    expect(fp100.footprintAreaKm2 / fp50.footprintAreaKm2).toBeCloseTo(4.0, 2);
+
+    // Shallow gimbal pitch (-10 deg with 50 deg VFOV looks above horizon on upper frame) clamps without Infinity/NaN
+    const shallowSample: DroneTelemetrySample = {
+      ...nadirSample,
+      altitudeAglMeters: 65,
+      gimbalPitchDeg: -10,
+    };
+    const shallowFp = projectCameraFootprint(canyon, shallowSample);
+    const maxHorizBound = 6 * shallowSample.altitudeAglMeters;
+
+    expect(shallowFp.corners).toHaveLength(4);
+    for (const corner of [...shallowFp.corners, shallowFp.center]) {
+      expect(Number.isFinite(corner.eastMeters)).toBe(true);
+      expect(Number.isFinite(corner.northMeters)).toBe(true);
+      const horizDist = Math.hypot(
+        corner.eastMeters - shallowSample.position.eastMeters,
+        corner.northMeters - shallowSample.position.northMeters
+      );
+      expect(horizDist).toBeLessThanOrEqual(maxHorizBound + 1e-6);
+    }
+    expect(Number.isFinite(shallowFp.footprintAreaKm2)).toBe(true);
+    expect(shallowFp.footprintAreaKm2).toBeGreaterThan(0);
+    expect(Number.isFinite(shallowFp.widthMeters) && shallowFp.widthMeters > 0).toBe(true);
+    expect(Number.isFinite(shallowFp.heightMeters) && shallowFp.heightMeters > 0).toBe(true);
+  });
+});
+
+describe("Contract 15 — Canopy-Aware Aerial Footprint Erasure & Multi-Frame Sun-Glare Rejection", () => {
+  it("yields > 2.5x higher effectiveAerialPod on 5% open meadow than 85% dense forest and conserves probability within 1e-9 on erasure", () => {
+    const baseCanyon = createSyntheticCanyonTerrain();
+    const openMeadow = {
+      ...baseCanyon,
+      canopyDensity: new Float32Array(baseCanyon.canopyDensity.length).fill(0.05),
+    };
+    const denseForest = {
+      ...baseCanyon,
+      canopyDensity: new Float32Array(baseCanyon.canopyDensity.length).fill(0.85),
+    };
+
+    const sample: DroneTelemetrySample = {
+      timeSec: 5,
+      position: { eastMeters: 0, northMeters: 150 },
+      altitudeAglMeters: 65,
+      headingDeg: 180,
+      gimbalPitchDeg: -85,
+      fovHorizontalDeg: 78,
+      fovVerticalDeg: 50,
+    };
+
+    const openFp = projectCameraFootprint(openMeadow, sample);
+    const denseFp = projectCameraFootprint(denseForest, sample);
+    expect(openFp.meanCanopyDensity).toBeCloseTo(0.05, 2);
+    expect(denseFp.meanCanopyDensity).toBeCloseTo(0.85, 2);
+    expect(openFp.effectiveAerialPod).toBeGreaterThan(denseFp.effectiveAerialPod * 2.5);
+
+    // Apply aerial footprint erasure on live digital twin and verify exact conservation & monotonic POS
+    const twin = new LostPersonDigitalTwin({
+      terrain: baseCanyon,
+      profile: LOST_PERSON_PROFILES.hiker,
+      ipp: { eastMeters: 0, northMeters: 150 },
+      agentCount: 6000,
+      seed: 1515,
+    });
+    twin.stepMinutes(25, DEFAULT_WEATHER);
+    const hotspots = twin.getHotspots(4);
+    expect(hotspots.length).toBeGreaterThanOrEqual(2);
+
+    const posBefore1 = twin.cumulativePos;
+    const fp1 = projectCameraFootprint(baseCanyon, {
+      ...sample,
+      position: hotspots[0]!.point,
+    });
+    const res1 = twin.applyAerialFootprintErasure(fp1);
+    expect(res1.cellsSwept).toBeGreaterThan(0);
+    expect(res1.deltaPos).toBeGreaterThan(0);
+    expect(twin.cumulativePos).toBeGreaterThan(posBefore1);
+    expect(twin.cumulativePos).toBeCloseTo(posBefore1 + res1.deltaPos, 12);
+
+    let sum1 = 0;
+    for (let i = 0; i < twin.poaGrid.length; i++) sum1 += twin.poaGrid[i]!;
+    expect(Math.abs(sum1 + twin.exitedProbability - 1.0)).toBeLessThanOrEqual(1e-9);
+    expect(twin.auditConservation(1e-9).isConserved).toBe(true);
+
+    // Second erasure pass must increase cumulativePos monotonically and preserve 1.000000 ± 1e-9
+    const posBefore2 = twin.cumulativePos;
+    const fp2 = projectCameraFootprint(baseCanyon, {
+      ...sample,
+      timeSec: 12,
+      position: hotspots[1]!.point,
+    });
+    const res2 = twin.applyAerialFootprintErasure(fp2);
+    expect(res2.cellsSwept).toBeGreaterThan(0);
+    expect(res2.deltaPos).toBeGreaterThan(0);
+    expect(twin.cumulativePos).toBeGreaterThan(posBefore2);
+
+    let sum2 = 0;
+    for (let i = 0; i < twin.poaGrid.length; i++) sum2 += twin.poaGrid[i]!;
+    expect(Math.abs(sum2 + twin.exitedProbability - 1.0)).toBeLessThanOrEqual(1e-9);
+    expect(twin.auditConservation(1e-9).isConserved).toBe(true);
+  });
+
+  it("quarantines single-frame sun glare while locking 3-frame anomalies, splits canopy modalities, and plans finite drone corridors", () => {
+    const boxes: FrameAnomalyBox[] = [
+      {
+        boxId: "glare-1",
+        frameIndex: 1,
+        timeSec: 1.0,
+        imageX: 0.82,
+        imageY: 0.19,
+        widthNorm: 0.03,
+        heightNorm: 0.03,
+        colorContrastScore: 0.91,
+        pixelArea: 260,
+        projectedPoint: { eastMeters: 420, northMeters: -310 },
+        labelHint: "specular creek glare",
+      },
+      {
+        boxId: "target-f1",
+        frameIndex: 1,
+        timeSec: 1.0,
+        imageX: 0.48,
+        imageY: 0.52,
+        widthNorm: 0.04,
+        heightNorm: 0.04,
+        colorContrastScore: 0.87,
+        pixelArea: 380,
+        projectedPoint: { eastMeters: -120, northMeters: 160 },
+        labelHint: "bright orange jacket",
+      },
+      {
+        boxId: "target-f2",
+        frameIndex: 2,
+        timeSec: 2.0,
+        imageX: 0.5,
+        imageY: 0.51,
+        widthNorm: 0.04,
+        heightNorm: 0.04,
+        colorContrastScore: 0.89,
+        pixelArea: 410,
+        projectedPoint: { eastMeters: -114, northMeters: 165 },
+        labelHint: "bright orange jacket",
+      },
+      {
+        boxId: "target-f3",
+        frameIndex: 3,
+        timeSec: 3.0,
+        imageX: 0.51,
+        imageY: 0.49,
+        widthNorm: 0.04,
+        heightNorm: 0.04,
+        colorContrastScore: 0.9,
+        pixelArea: 395,
+        projectedPoint: { eastMeters: -125, northMeters: 154 },
+        labelHint: "bright orange jacket",
+      },
+    ];
+
+    const clustered = clusterMultiFrameDetections(boxes, {
+      clusterRadiusMeters: 32,
+      minFramesForPersistence: 2,
+    });
+    expect(clustered.singleFrameGlareCount).toBe(1);
+    expect(clustered.tracks).toHaveLength(2);
+
+    const persistentTrack = clustered.tracks.find((t) => t.frameHits === 3);
+    const glareTrack = clustered.tracks.find((t) => t.frameHits === 1);
+    expect(persistentTrack).toBeDefined();
+    expect(persistentTrack!.disposition).toBe("uncertain_preview");
+    expect(persistentTrack!.geminiVerified).toBe(false);
+    expect(
+      Math.hypot(
+        persistentTrack!.projectedPoint.eastMeters - -120,
+        persistentTrack!.projectedPoint.northMeters - 160
+      )
+    ).toBeLessThan(10);
+
+    expect(glareTrack).toBeDefined();
+    expect(glareTrack!.disposition).toBe("quarantined");
+
+    // Multi-modal canopy allocation routes open terrain to drones and dense canopy to Foot/K9
+    const canyon = createSyntheticCanyonTerrain();
+    const twin = new LostPersonDigitalTwin({
+      terrain: canyon,
+      profile: LOST_PERSON_PROFILES.hiker,
+      ipp: { eastMeters: 350, northMeters: 0 },
+      agentCount: 5000,
+      seed: 1542,
+    });
+    twin.stepMinutes(45, DEFAULT_WEATHER);
+
+    const split = computeMultiModalCanopySplit(canyon, twin.poaGrid, 0.24);
+    expect(split.openTerrainPoaMass).toBeGreaterThan(0.05);
+    expect(split.denseCanopyPoaMass).toBeGreaterThan(0.05);
+    expect(split.openTerrainPoaMass + split.denseCanopyPoaMass).toBeCloseTo(
+      twin.auditConservation().poaGridSum,
+      9
+    );
+    expect(split.aerialClearedAreaKm2).toBeCloseTo(0.24, 6);
+    expect(split.droneRecommendedSectors.length).toBeGreaterThanOrEqual(1);
+    expect(split.footK9CanopySectors.length).toBeGreaterThanOrEqual(1);
+
+    for (const sector of split.droneRecommendedSectors) {
+      const cell = pointToCellIndex(canyon, sector.eastMeters, sector.northMeters);
+      expect(cell.inBounds).toBe(true);
+      expect(canyon.canopyDensity[cell.index]!).toBeLessThan(0.42);
+    }
+    for (const sector of split.footK9CanopySectors) {
+      const cell = pointToCellIndex(canyon, sector.eastMeters, sector.northMeters);
+      expect(cell.inBounds).toBe(true);
+      expect(canyon.canopyDensity[cell.index]!).toBeGreaterThanOrEqual(0.42);
+    }
+
+    // Optimal drone corridor path yields valid finite telemetry waypoints in bounds
+    const corridor = generateOptimalDroneCorridorPath(canyon, twin.poaGrid, {
+      altitudeAglMeters: 65,
+      maxWaypoints: 16,
+    });
+    expect(corridor).toHaveLength(16);
+    const maxEast = canyon.minEastMeters + canyon.cols * canyon.cellSizeMeters;
+    const maxNorth = canyon.minNorthMeters + canyon.rows * canyon.cellSizeMeters;
+
+    for (let i = 0; i < corridor.length; i++) {
+      const wp = corridor[i]!;
+      expect(Number.isFinite(wp.timeSec)).toBe(true);
+      expect(Number.isFinite(wp.position.eastMeters)).toBe(true);
+      expect(Number.isFinite(wp.position.northMeters)).toBe(true);
+      expect(wp.position.eastMeters).toBeGreaterThanOrEqual(canyon.minEastMeters);
+      expect(wp.position.eastMeters).toBeLessThanOrEqual(maxEast);
+      expect(wp.position.northMeters).toBeGreaterThanOrEqual(canyon.minNorthMeters);
+      expect(wp.position.northMeters).toBeLessThanOrEqual(maxNorth);
+      expect(wp.altitudeAglMeters).toBe(65);
+      expect(Number.isFinite(wp.headingDeg) && wp.headingDeg >= 0 && wp.headingDeg < 360).toBe(true);
+      expect(Number.isFinite(wp.gimbalPitchDeg)).toBe(true);
+      expect(Number.isFinite(wp.fovHorizontalDeg) && wp.fovHorizontalDeg > 0).toBe(true);
+      expect(Number.isFinite(wp.fovVerticalDeg) && wp.fovVerticalDeg > 0).toBe(true);
+      if (i > 0) {
+        expect(wp.timeSec).toBeGreaterThan(corridor[i - 1]!.timeSec);
+      }
+    }
+  });
+});
+
+describe("Contract 16 — Hardware-Honest Relay Range Profiles", () => {
+  it("enforces monotonic coverage starlink_wifi <= outdoor_ap <= lora_vhf and ZERO cells beyond 45m gain signal under starlink_wifi", () => {
+    expect(RELAY_HARDWARE_PROFILES.starlink_wifi.maxRangeMeters).toBe(45);
+    expect(RELAY_HARDWARE_PROFILES.starlink_outdoor_ap.maxRangeMeters).toBe(500);
+    expect(RELAY_HARDWARE_PROFILES.starlink_lora_vhf.maxRangeMeters).toBe(4000);
+
+    const canyon = createSyntheticCanyonTerrain({ cols: 48, rows: 48, cellSizeMeters: 50 });
+    const twin = new LostPersonDigitalTwin({
+      terrain: canyon,
+      profile: LOST_PERSON_PROFILES.hiker,
+      ipp: { eastMeters: 150, northMeters: 100 },
+      agentCount: 2000,
+      seed: 1616,
+    });
+    twin.stepMinutes(35, DEFAULT_WEATHER);
+
+    const existingTowers = [{ position: { eastMeters: -1500, northMeters: 0 }, antennaHeightMeters: 25 }];
+
+    const wifi = optimizeRidgeRelayPlacement({
+      terrain: canyon,
+      poaGrid: twin.poaGrid,
+      existingTowers,
+      hardwareProfile: "starlink_wifi",
+      candidateCount: 10,
+    });
+    const ap = optimizeRidgeRelayPlacement({
+      terrain: canyon,
+      poaGrid: twin.poaGrid,
+      existingTowers,
+      hardwareProfile: "starlink_outdoor_ap",
+      candidateCount: 10,
+    });
+    const lora = optimizeRidgeRelayPlacement({
+      terrain: canyon,
+      poaGrid: twin.poaGrid,
+      existingTowers,
+      hardwareProfile: "starlink_lora_vhf",
+      candidateCount: 10,
+    });
+
+    expect(wifi.hardwareProfile).toBe("starlink_wifi");
+    expect(wifi.maxRangeMeters).toBe(45);
+    expect(ap.hardwareProfile).toBe("starlink_outdoor_ap");
+    expect(ap.maxRangeMeters).toBe(500);
+    expect(lora.hardwareProfile).toBe("starlink_lora_vhf");
+    expect(lora.maxRangeMeters).toBe(4000);
+
+    // Strict range monotonicity across hardware tiers
+    expect(wifi.optimizedCoverageFractionOfPoa).toBeLessThanOrEqual(ap.optimizedCoverageFractionOfPoa);
+    expect(ap.optimizedCoverageFractionOfPoa).toBeLessThanOrEqual(lora.optimizedCoverageFractionOfPoa);
+    expect(lora.optimizedCoverageFractionOfPoa).toBeGreaterThan(wifi.optimizedCoverageFractionOfPoa);
+
+    // ZERO cells farther than 45m from the recommended relay point may gain signal under starlink_wifi
+    let wifiLeakedCellsBeyond45m = 0;
+    for (let i = 0; i < wifi.optimizedSignalGrid.length; i++) {
+      const pt = cellIndexToLocalCenter(canyon, i);
+      const dist = Math.hypot(
+        pt.eastMeters - wifi.recommendedRelayPoint.eastMeters,
+        pt.northMeters - wifi.recommendedRelayPoint.northMeters
+      );
+      const gain = (wifi.optimizedSignalGrid[i] ?? 0) - (wifi.baselineSignalGrid[i] ?? 0);
+      if (dist > 45 && gain > 1e-6) {
+        wifiLeakedCellsBeyond45m++;
+      }
+    }
+    expect(wifiLeakedCellsBeyond45m).toBe(0);
+
+    // Outdoor sector AP must also strictly respect its 500m range cap
+    let apLeakedCellsBeyond500m = 0;
+    for (let i = 0; i < ap.optimizedSignalGrid.length; i++) {
+      const pt = cellIndexToLocalCenter(canyon, i);
+      const dist = Math.hypot(
+        pt.eastMeters - ap.recommendedRelayPoint.eastMeters,
+        pt.northMeters - ap.recommendedRelayPoint.northMeters
+      );
+      const gain = (ap.optimizedSignalGrid[i] ?? 0) - (ap.baselineSignalGrid[i] ?? 0);
+      if (dist > 500 && gain > 1e-6) {
+        apLeakedCellsBeyond500m++;
+      }
+    }
+    expect(apLeakedCellsBeyond500m).toBe(0);
   });
 });

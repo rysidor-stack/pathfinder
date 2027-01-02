@@ -334,6 +334,7 @@ export type MissionLedgerEventKind =
   | "intake_branch_resolved"
   | "step"
   | "search_segment"
+  | "aerial_footprint"
   | "clue_evaluated"
   | "clue_accepted"
   | "clue_retracted"
@@ -349,7 +350,7 @@ export interface MissionLedgerEntry {
   kind: MissionLedgerEventKind;
   title: string;
   detail: string;
-  source: "hq_operator" | "field_phone" | "offline_packet" | "sim_drill" | "system";
+  source: "hq_operator" | "field_phone" | "offline_packet" | "sim_drill" | "drone_stream" | "system";
   disposition?: EvidenceDisposition;
   receipt?: GeminiRuntimeReceipt;
   beforePos: number;
@@ -357,4 +358,90 @@ export interface MissionLedgerEntry {
   totalVariationShift: number;
   conservationDeviation: number;
   retractedByEventId?: string;
+}
+
+export type RelayHardwareProfileId = "starlink_wifi" | "starlink_outdoor_ap" | "starlink_lora_vhf";
+
+export interface RelayHardwareProfile {
+  id: RelayHardwareProfileId;
+  label: string;
+  shortLabel: string;
+  maxRangeMeters: number;
+  antennaHeightMeters: number;
+  notes: string;
+}
+
+export interface DroneTelemetrySample {
+  timeSec: number;
+  position: LocalPointMeters;
+  altitudeAglMeters: number;
+  headingDeg: number;
+  /** Gimbal pitch in degrees below horizon (-90 = straight nadir down, -45 = oblique forward) */
+  gimbalPitchDeg: number;
+  fovHorizontalDeg: number;
+  fovVerticalDeg: number;
+  latDeg?: number;
+  lonDeg?: number;
+}
+
+export interface DroneFootprintPolygon {
+  corners: LocalPointMeters[];
+  center: LocalPointMeters;
+  widthMeters: number;
+  heightMeters: number;
+  footprintAreaKm2: number;
+  meanCanopyDensity: number;
+  effectiveAerialPod: number;
+}
+
+export interface FrameAnomalyBox {
+  boxId: string;
+  frameIndex: number;
+  timeSec: number;
+  imageX: number;
+  imageY: number;
+  widthNorm: number;
+  heightNorm: number;
+  colorContrastScore: number;
+  pixelArea: number;
+  projectedPoint: LocalPointMeters;
+  labelHint: string;
+  cropDataUrl?: string;
+}
+
+export interface MultiFrameTrackCandidate {
+  trackId: string;
+  projectedPoint: LocalPointMeters;
+  frameHits: number;
+  firstSeenSec: number;
+  lastSeenSec: number;
+  maxColorScore: number;
+  latestCropDataUrl?: string;
+  geminiVerified: boolean;
+  decisionAuthenticityNoul?: number;
+  disposition: EvidenceDisposition;
+  visualEvidence: string;
+  isSimulatedFlight: boolean;
+  receipt?: GeminiRuntimeReceipt;
+}
+
+export interface MultiModalAllocationSummary {
+  openTerrainPoaMass: number;
+  denseCanopyPoaMass: number;
+  droneRecommendedSectors: LocalPointMeters[];
+  footK9CanopySectors: LocalPointMeters[];
+  aerialClearedAreaKm2: number;
+}
+
+export interface DroneStreamState {
+  active: boolean;
+  isSimulatedFlight: boolean;
+  framesParsed: number;
+  singleFrameGlareRejected: number;
+  aerialClearedAreaKm2: number;
+  latestTelemetry: DroneTelemetrySample | null;
+  latestFootprint: DroneFootprintPolygon | null;
+  flightPath: DroneTelemetrySample[];
+  tracks: MultiFrameTrackCandidate[];
+  multiModalSplit: MultiModalAllocationSummary;
 }

@@ -27,7 +27,10 @@ type PinVariant =
   | "relayProposed"
   | "tdoa"
   | "branchA"
-  | "branchB";
+  | "branchB"
+  | "drone"
+  | "droneLock"
+  | "droneLockAccepted";
 
 interface PinLabelSpec {
   id: string;
@@ -356,6 +359,7 @@ export const Terrain3DCanvas: React.FC<Terrain3DCanvasProps> = ({
     overlayGroup: THREE.Group;
     sonarRings: Array<{ mesh: THREE.Mesh; baseScale: number; phaseOffset: number }>;
     bridgePulses: Array<{ mesh: THREE.Mesh; curve: THREE.QuadraticBezierCurve3; phaseOffset: number }>;
+    dronePulses: Array<{ mesh: THREE.Mesh; baseScale: number; phaseOffset: number }>;
     rafId: number;
   } | null>(null);
 
@@ -423,6 +427,7 @@ export const Terrain3DCanvas: React.FC<Terrain3DCanvasProps> = ({
       overlayGroup,
       sonarRings: [] as Array<{ mesh: THREE.Mesh; baseScale: number; phaseOffset: number }>,
       bridgePulses: [] as Array<{ mesh: THREE.Mesh; curve: THREE.QuadraticBezierCurve3; phaseOffset: number }>,
+      dronePulses: [] as Array<{ mesh: THREE.Mesh; baseScale: number; phaseOffset: number }>,
       rafId: 0,
     };
     sceneRef.current = state;
@@ -503,6 +508,11 @@ export const Terrain3DCanvas: React.FC<Terrain3DCanvasProps> = ({
         pulse.mesh.scale.setScalar(0.75 + 0.55 * fade);
       }
 
+      for (const dp of state.dronePulses) {
+        const wave = 0.5 + 0.5 * Math.sin(t * 4.2 + dp.phaseOffset);
+        dp.mesh.scale.setScalar(dp.baseScale * (0.85 + 0.35 * wave));
+      }
+
       renderer.render(scene, camera);
 
       // Project 3D HUD pin callouts + run 2D AABB de-collision & viewport edge clamping + leader lines
@@ -513,7 +523,9 @@ export const Terrain3DCanvas: React.FC<Terrain3DCanvasProps> = ({
 
       const priorityOf = (spec: PinLabelSpec): number => {
         if (spec.variant === "tdoa") return 100;
+        if (spec.variant === "droneLock" || spec.variant === "droneLockAccepted") return 97;
         if (spec.variant === "branchA" || spec.variant === "branchB") return 95;
+        if (spec.variant === "drone") return 92;
         if (spec.variant === "relay" || spec.variant === "relayProposed") return 90;
         if (spec.variant === "ipp") return 80;
         if (spec.isLive) return 76;
@@ -524,6 +536,13 @@ export const Terrain3DCanvas: React.FC<Terrain3DCanvasProps> = ({
 
       const hasBranchPins = pinSpecsRef.current.some(
         (p) => p.variant === "branchA" || p.variant === "branchB"
+      );
+      const hasDroneOrTdoaPins = pinSpecsRef.current.some(
+        (p) =>
+          p.variant === "drone" ||
+          p.variant === "droneLock" ||
+          p.variant === "droneLockAccepted" ||
+          p.variant === "tdoa"
       );
 
       const placed: Array<{
@@ -544,14 +563,21 @@ export const Terrain3DCanvas: React.FC<Terrain3DCanvasProps> = ({
         const leaderEl = leaderElsRef.current.get(spec.id);
         if (!domEl) continue;
 
-        // Keep 390px mobile viewport ultra-clean: suppress extra simulated flank sweeper tags when cramped,
-        // while ALWAYS preserving real LIVE human phones, branch diff tags, and primary caller/listener pins
+        // Keep 390px mobile viewport ultra-clean AND prevent 10-pill stack clutter over Drone/TDOA apex on desktop:
+        // always keep LIVE human phones, IPP, caller/listener, Drone, Drone Lock, TDOA, Relay, and primary Bravo-1.
         const suppressSimSweeperOnMobile =
           !isDesktop &&
           spec.variant === "sweeper" &&
           !spec.isLive &&
           (hasBranchPins || (spec.id !== "s-bravo-1" && spec.id !== "s-bravo-2"));
-        if (suppressSimSweeperOnMobile) {
+        const suppressCrowdedSimFlankOnDesktop =
+          isDesktop &&
+          hasDroneOrTdoaPins &&
+          spec.variant === "sweeper" &&
+          !spec.isLive &&
+          spec.id !== "s-bravo-1" &&
+          spec.id !== "s-bravo-3";
+        if (suppressSimSweeperOnMobile || suppressCrowdedSimFlankOnDesktop) {
           domEl.style.transform = "translate3d(-9999px, -9999px, 0)";
           if (leaderEl) leaderEl.setAttribute("opacity", "0");
           continue;
@@ -575,23 +601,32 @@ export const Terrain3DCanvas: React.FC<Terrain3DCanvasProps> = ({
 
         const w = domEl.offsetWidth || 86;
         const h = domEl.offsetHeight || 20;
-        // Deterministic initial fanning so co-located Alpha-1, Alpha-2, and IPP split cleanly before repulsion
+        // Deterministic initial fanning so co-located Alpha-1, Alpha-2, Drone, TDOA, and IPP split cleanly before repulsion
         let initDx = 0;
         let initDy = -16;
         if (spec.variant === "caller") {
-          initDx = -60;
-          initDy = -24;
+          initDx = -82;
+          initDy = -18;
         } else if (spec.variant === "listener") {
-          initDx = 62;
-          initDy = -22;
+          initDx = 82;
+          initDy = -16;
         } else if (spec.variant === "ipp") {
           initDx = 0;
-          initDy = 24;
+          initDy = 30;
         } else if (spec.variant === "branchA") {
-          initDx = -38;
-          initDy = -26;
+          initDx = -42;
+          initDy = -28;
         } else if (spec.variant === "branchB") {
-          initDx = 38;
+          initDx = 42;
+          initDy = -24;
+        } else if (spec.variant === "tdoa") {
+          initDx = -72;
+          initDy = -56;
+        } else if (spec.variant === "drone") {
+          initDx = 54;
+          initDy = -54;
+        } else if (spec.variant === "droneLock" || spec.variant === "droneLockAccepted") {
+          initDx = 84;
           initDy = -22;
         }
 
@@ -771,6 +806,7 @@ export const Terrain3DCanvas: React.FC<Terrain3DCanvasProps> = ({
     }
     ctx.sonarRings = [];
     ctx.bridgePulses = [];
+    ctx.dronePulses = [];
     const nextPinSpecs: PinLabelSpec[] = [];
 
     const hasCounterfactualDiff =
@@ -1326,6 +1362,208 @@ export const Terrain3DCanvas: React.FC<Terrain3DCanvasProps> = ({
       ctx.overlayGroup.add(pin);
     }
 
+    // 7. Live Drone Video Sweep: 3D Aerial Corridor, Moving UAV + Camera Frustum Footprint, & Multi-Frame Track Pins
+    const droneStream = mission.droneStream;
+    if (droneStream) {
+      // 7a. Sleek elevated cyan-dashed 3D aerial flight corridor
+      if (
+        droneStream.flightPath.length >= 2 &&
+        (droneStream.active || droneStream.framesParsed > 0)
+      ) {
+        const corridorPts = droneStream.flightPath.map((wp) =>
+          localToWorld(wp.position.eastMeters, wp.position.northMeters, 4.2)
+        );
+        const corridorLine = new THREE.Line(
+          new THREE.BufferGeometry().setFromPoints(corridorPts),
+          new THREE.LineDashedMaterial({
+            color: 0x22d3ee,
+            dashSize: 0.65,
+            gapSize: 0.35,
+            transparent: true,
+            opacity: 0.9,
+          })
+        );
+        corridorLine.computeLineDistances();
+        ctx.overlayGroup.add(corridorLine);
+      }
+
+      // 7b. Live Moving 3D Drone Marker & Camera Ground-Footprint Polygon + Frustum Rays
+      if (droneStream.latestTelemetry && droneStream.latestFootprint) {
+        const telem = droneStream.latestTelemetry;
+        const fp = droneStream.latestFootprint;
+        const dronePos = localToWorld(telem.position.eastMeters, telem.position.northMeters, 4.2);
+
+        const uavGroup = new THREE.Group();
+        uavGroup.position.copy(dronePos);
+        uavGroup.rotation.y = -((telem.headingDeg || 0) * Math.PI) / 180;
+
+        // Glowing cyan/orange UAV fuselage octahedron
+        const bodyMesh = new THREE.Mesh(
+          new THREE.OctahedronGeometry(0.42, 0),
+          new THREE.MeshStandardMaterial({
+            color: 0x22d3ee,
+            emissive: 0xff6d24,
+            emissiveIntensity: 0.72,
+            roughness: 0.25,
+            metalness: 0.3,
+          })
+        );
+        uavGroup.add(bodyMesh);
+
+        // 4 quadcopter arms + small rotor rings (orange forward, cyan aft)
+        const rotorOffsets: ReadonlyArray<readonly [number, number, number]> = [
+          [-0.56, 0.08, -0.56],
+          [0.56, 0.08, -0.56],
+          [-0.56, 0.08, 0.56],
+          [0.56, 0.08, 0.56],
+        ];
+        const armPts: THREE.Vector3[] = [];
+        for (let rIdx = 0; rIdx < rotorOffsets.length; rIdx++) {
+          const [rx, ry, rz] = rotorOffsets[rIdx]!;
+          const isFront = rIdx < 2;
+          armPts.push(new THREE.Vector3(0, 0, 0), new THREE.Vector3(rx, ry, rz));
+          const rotorRing = new THREE.Mesh(
+            new THREE.RingGeometry(0.17, 0.28, 18),
+            new THREE.MeshBasicMaterial({
+              color: isFront ? 0xff7043 : 0x38bdf8,
+              side: THREE.DoubleSide,
+              transparent: true,
+              opacity: 0.92,
+            })
+          );
+          rotorRing.rotation.x = -Math.PI / 2;
+          rotorRing.position.set(rx, ry, rz);
+          uavGroup.add(rotorRing);
+        }
+        const armsMesh = new THREE.LineSegments(
+          new THREE.BufferGeometry().setFromPoints(armPts),
+          new THREE.LineBasicMaterial({ color: 0xe2e8f0, transparent: true, opacity: 0.85 })
+        );
+        uavGroup.add(armsMesh);
+        ctx.overlayGroup.add(uavGroup);
+
+        nextPinSpecs.push({
+          id: "drone-uav",
+          text: droneStream.isSimulatedFlight ? "DRONE [SIM]" : "DRONE [LIVE]",
+          variant: "drone",
+          isLive: !droneStream.isSimulatedFlight,
+          worldPos: dronePos.clone().add(new THREE.Vector3(0, 1.05, 0)),
+        });
+
+        // Projected camera ground-footprint polygon on 3D terrain mesh + 4 frustum projection lines
+        if (fp.corners.length >= 3) {
+          const cornerWorldPts = fp.corners.map((c) =>
+            localToWorld(c.eastMeters, c.northMeters, 0.28)
+          );
+
+          // Fan-triangulated translucent cyan ground quad
+          const quadVerts: number[] = [];
+          const p0 = cornerWorldPts[0]!;
+          for (let i = 1; i < cornerWorldPts.length - 1; i++) {
+            const pa = cornerWorldPts[i]!;
+            const pb = cornerWorldPts[i + 1]!;
+            quadVerts.push(p0.x, p0.y, p0.z, pa.x, pa.y, pa.z, pb.x, pb.y, pb.z);
+          }
+          const quadGeom = new THREE.BufferGeometry();
+          quadGeom.setAttribute("position", new THREE.Float32BufferAttribute(quadVerts, 3));
+          const quadMesh = new THREE.Mesh(
+            quadGeom,
+            new THREE.MeshBasicMaterial({
+              color: 0x22d3ee,
+              transparent: true,
+              opacity: 0.24,
+              side: THREE.DoubleSide,
+              depthWrite: false,
+            })
+          );
+          ctx.overlayGroup.add(quadMesh);
+
+          // Crisp cyan footprint perimeter outline
+          const outlinePts = [...cornerWorldPts, cornerWorldPts[0]!];
+          const fpOutline = new THREE.Line(
+            new THREE.BufferGeometry().setFromPoints(outlinePts),
+            new THREE.LineBasicMaterial({
+              color: 0x67e8f9,
+              transparent: true,
+              opacity: 0.95,
+            })
+          );
+          ctx.overlayGroup.add(fpOutline);
+
+          // 4 frustum projection lines from hovering drone down to ground footprint corners
+          const frustumPts: THREE.Vector3[] = [];
+          for (const cornerPt of cornerWorldPts) {
+            frustumPts.push(dronePos, cornerPt);
+          }
+          const frustumLines = new THREE.LineSegments(
+            new THREE.BufferGeometry().setFromPoints(frustumPts),
+            new THREE.LineBasicMaterial({
+              color: 0x38bdf8,
+              transparent: true,
+              opacity: 0.48,
+            })
+          );
+          ctx.overlayGroup.add(frustumLines);
+        }
+      }
+
+      // 7c. Multi-Frame Persistent Track Pins (frameHits >= 2) as pulsing amber/emerald spheres
+      const persistentTracks = droneStream.tracks.filter(
+        (tr) =>
+          tr.frameHits >= 2 &&
+          tr.disposition !== "retracted" &&
+          Number.isFinite(tr.projectedPoint.eastMeters) &&
+          Number.isFinite(tr.projectedPoint.northMeters)
+      );
+      for (let tIdx = 0; tIdx < persistentTracks.length; tIdx++) {
+        const tr = persistentTracks[tIdx]!;
+        const isAccepted = tr.disposition === "accepted";
+        const trackColor = isAccepted ? 0x2ec486 : 0xf59e0b;
+        const groundPt = localToWorld(tr.projectedPoint.eastMeters, tr.projectedPoint.northMeters, 0.3);
+        const spherePt = localToWorld(tr.projectedPoint.eastMeters, tr.projectedPoint.northMeters, 1.05);
+
+        const sphere = new THREE.Mesh(
+          new THREE.SphereGeometry(0.46, 16, 16),
+          new THREE.MeshStandardMaterial({
+            color: trackColor,
+            emissive: trackColor,
+            emissiveIntensity: isAccepted ? 0.78 : 0.68,
+            roughness: 0.25,
+          })
+        );
+        sphere.position.copy(spherePt);
+        ctx.overlayGroup.add(sphere);
+        ctx.dronePulses.push({ mesh: sphere, baseScale: 1.0, phaseOffset: tIdx * 1.15 });
+
+        const baseRing = new THREE.Mesh(
+          new THREE.RingGeometry(0.48, 0.76, 28),
+          new THREE.MeshBasicMaterial({
+            color: trackColor,
+            side: THREE.DoubleSide,
+            transparent: true,
+            opacity: 0.85,
+            depthWrite: false,
+          })
+        );
+        baseRing.rotation.x = -Math.PI / 2;
+        baseRing.position.copy(groundPt);
+        ctx.overlayGroup.add(baseRing);
+
+        const stemLine = new THREE.Line(
+          new THREE.BufferGeometry().setFromPoints([groundPt, spherePt]),
+          new THREE.LineBasicMaterial({ color: trackColor, transparent: true, opacity: 0.75 })
+        );
+        ctx.overlayGroup.add(stemLine);
+
+        nextPinSpecs.push({
+          id: `drone-track-${tr.trackId}`,
+          text: `DRONE LOCK (${tr.frameHits}f)`,
+          variant: isAccepted ? "droneLockAccepted" : "droneLock",
+          worldPos: spherePt.clone().add(new THREE.Vector3(0, 0.95, 0)),
+        });
+      }
+    }
+
     pinSpecsRef.current = nextPinSpecs;
     setPinLabels(nextPinSpecs.map(({ id, text, variant, isLive }) => ({ id, text, variant, isLive })));
   }, [mission, showRfShadows, showAcoustics, showCooperation, counterfactualDiff, webglFallback]);
@@ -1352,7 +1590,9 @@ export const Terrain3DCanvas: React.FC<Terrain3DCanvasProps> = ({
   const getPinLabelClass = (variant: PinVariant): string => {
     if (variant === "relayProposed") return "map-pin-label relay";
     if (variant === "branchA") return "map-pin-label caller";
-    if (variant === "branchB") return "map-pin-label sweeper";
+    if (variant === "branchB" || variant === "drone") return "map-pin-label sweeper";
+    if (variant === "droneLockAccepted") return "map-pin-label relay";
+    if (variant === "droneLock") return "map-pin-label ipp";
     return `map-pin-label ${variant}`;
   };
 
@@ -1376,6 +1616,27 @@ export const Terrain3DCanvas: React.FC<Terrain3DCanvasProps> = ({
         background: "rgba(8, 51, 68, 0.9)",
         borderColor: "#22d3ee",
         color: "#cffafe",
+      };
+    }
+    if (variant === "drone") {
+      return {
+        background: "rgba(8, 36, 52, 0.92)",
+        borderColor: "rgba(34, 211, 238, 0.9)",
+        color: "#cffafe",
+      };
+    }
+    if (variant === "droneLock") {
+      return {
+        background: "rgba(56, 35, 7, 0.92)",
+        borderColor: "rgba(245, 158, 11, 0.92)",
+        color: "#fde68a",
+      };
+    }
+    if (variant === "droneLockAccepted") {
+      return {
+        background: "rgba(9, 48, 34, 0.92)",
+        borderColor: "rgba(46, 196, 134, 0.92)",
+        color: "#a7f3d0",
       };
     }
     if (isLive && variant === "sweeper") {

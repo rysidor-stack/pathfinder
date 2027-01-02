@@ -200,6 +200,40 @@ export function computeTerrainDerivatives(grid: TerrainGrid): void {
       }
     }
   }
+
+  // Derive realistic topographic canopy contrast when grid has a flat/unpopulated canopy array:
+  // exposed upper ridges & steep rocky scree stay open (ideal for drone sweeps), while moist
+  // sheltered valley hollows & riparian creek corridors hold denser woodland canopy (Foot/K9).
+  let minCan = Infinity;
+  let maxCan = -Infinity;
+  for (let i = 0; i < grid.canopyDensity.length; i++) {
+    const v = grid.canopyDensity[i] ?? 0;
+    if (v < minCan) minCan = v;
+    if (v > maxCan) maxCan = v;
+  }
+  if (maxCan - minCan < 0.02) {
+    let minZ = Infinity;
+    let maxZ = -Infinity;
+    for (let i = 0; i < elevMeters.length; i++) {
+      const z = elevMeters[i] ?? 0;
+      if (z < minZ) minZ = z;
+      if (z > maxZ) maxZ = z;
+    }
+    const zSpan = Math.max(1, maxZ - minZ);
+    for (let i = 0; i < cols * rows; i++) {
+      const relElev = ((elevMeters[i] ?? minZ) - minZ) / zSpan; // 0 = valley floor, 1 = exposed ridge peak
+      const slope = grid.slopeTan[i] ?? 0;
+      const creek = grid.creekNoiseFactor[i] ?? 0;
+      const northFacing = Math.max(0, -(grid.downhillNorth[i] ?? 0)); // cooler moister north slopes hold trees
+      const raw =
+        0.58 -
+        0.38 * relElev -
+        0.22 * Math.min(1, slope / 0.75) +
+        0.24 * creek +
+        0.12 * northFacing;
+      grid.canopyDensity[i] = Math.max(0.08, Math.min(0.88, raw));
+    }
+  }
 }
 
 /**
@@ -484,8 +518,14 @@ export function createSyntheticCanyonTerrain(options?: {
       creekNoiseFactor[idx] = Math.exp(-((east / 85) ** 2));
       // Bench trail along east = -220m
       trailFactor[idx] = Math.exp(-(((east + 220) / 45) ** 2));
-      // Denser canopy down in the drainage, sparser on ridges
-      canopyDensity[idx] = 0.25 + 0.55 * Math.exp(-((east / 400) ** 2));
+      // Shaded west canyon wall & creek bottom hold dense woodland; sunlit east bench opens
+      // into alpine meadows interleaved with oak groves (real Drone-open vs Foot/K9-canopy split).
+      const baseValleyCanopy = 0.25 + 0.55 * Math.exp(-((east / 400) ** 2));
+      const eastMeadowWeight = 1 / (1 + Math.exp(-(east - 45) / 28));
+      const eastPatchyCanopy =
+        0.18 + 0.34 * (0.5 + 0.5 * Math.sin(east / 110 - 1.5) * Math.cos(north / 110 - 0.2));
+      canopyDensity[idx] =
+        baseValleyCanopy * (1 - eastMeadowWeight) + eastPatchyCanopy * eastMeadowWeight;
     }
   }
 

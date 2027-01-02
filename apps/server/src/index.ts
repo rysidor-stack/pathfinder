@@ -6,7 +6,13 @@ import express from "express";
 import cors from "cors";
 import { WebSocketServer, type WebSocket } from "ws";
 import QRCode from "qrcode";
-import { MISSION_PRESETS, type LocalPointMeters, type SyncAudioDetection } from "@pathfinder/core";
+import {
+  MISSION_PRESETS,
+  type DroneTelemetrySample,
+  type LocalPointMeters,
+  type RelayHardwareProfileId,
+  type SyncAudioDetection,
+} from "@pathfinder/core";
 import {
   GeminiSarService,
   parseBase64Image,
@@ -16,6 +22,7 @@ import {
   HttpStatusError,
   MissionManager,
   generateIsolatedMissionId,
+  type IncomingFrameAnomalyBox,
 } from "./mission/manager.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -72,10 +79,33 @@ const mutationRateLimiter = new SlidingWindowRateLimiter(
   })()
 );
 
+const geocodeRateLimiter = new SlidingWindowRateLimiter(
+  60_000,
+  (() => {
+    const raw = Number(process.env.PATHFINDER_GEOCODE_RATE_LIMIT ?? 30);
+    return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 30;
+  })()
+);
+
+const VALID_RELAY_HARDWARE_PROFILES = new Set<RelayHardwareProfileId>([
+  "starlink_wifi",
+  "starlink_outdoor_ap",
+  "starlink_lora_vhf",
+]);
+
 function requireMutationRateLimit(req: express.Request, res: express.Response): boolean {
   const rl = mutationRateLimiter.check(req.ip ?? "local");
   if (!rl.allowed) {
     res.status(429).json({ error: "Rate limit exceeded; please retry in 60s." });
+    return false;
+  }
+  return true;
+}
+
+function requireGeocodeRateLimit(req: express.Request, res: express.Response): boolean {
+  const rl = geocodeRateLimiter.check(req.ip ?? "local");
+  if (!rl.allowed) {
+    res.status(429).json({ error: "Geocode rate limit exceeded; please retry in 60s." });
     return false;
   }
   return true;
@@ -177,6 +207,101 @@ app.get("/api/presets", (_req, res) => {
       scenarioBrief: p.scenarioBrief,
     })),
   });
+});
+
+app.get("/api/geocode", async (req, res) => {
+  if (!requireGeocodeRateLimit(req, res)) return;
+
+  const rawQuery = typeof req.query.q === "string" ? req.query.q.trim() : "";
+  if (rawQuery.length === 0) {
+    return res.json({ results: [] });
+  }
+  if (rawQuery.length > 200) {
+    return res.status(400).json({ error: "Query q exceeds maximum length (200 chars)." });
+  }
+
+  // Direct lat/lon coordinate parsing without external network lookup
+  const coordMatch = /^\s*([-+]?\d+(?:\.\d+)?)\s*[,;\s]\s*([-+]?\d+(?:\.\d+)?)\s*$/.exec(rawQuery);
+  if (coordMatch) {
+    const latDeg = Number.parseFloat(coordMatch[1]!);
+    const lonDeg = Number.parseFloat(coordMatch[2]!);
+    if (
+      Number.isFinite(latDeg) &&
+      latDeg >= -90 &&
+      latDeg <= 90 &&
+      Number.isFinite(lonDeg) &&
+      lonDeg >= -180 &&
+      lonDeg <= 180
+    ) {
+      return res.json({
+        results: [
+          {
+            name: `Custom Coordinates (${latDeg.toFixed(4)}, ${lonDeg.toFixed(4)})`,
+            region: "Direct Lat/Lon",
+            latDeg,
+            lonDeg,
+          },
+        ],
+      });
+    }
+    return res.status(400).json({
+      error: "Direct coordinates must have finite latitude (-90..90) and longitude (-180..180).",
+    });
+  }
+
+  try {
+    const url = `https://nominatim.openstreetmap.org/search?format=json&limit=5&q=${encodeURIComponent(rawQuery)}`;
+    const upstream = await fetch(url, {
+      headers: {
+        "User-Agent": "PATHFINDER-SAR-Hackathon/1.0",
+        Accept: "application/json",
+      },
+      signal: AbortSignal.timeout(4000),
+    });
+
+    if (!upstream.ok) {
+      return res.json({ results: [] });
+    }
+
+    const rawItems = (await upstream.json()) as Array<{
+      display_name?: string;
+      name?: string;
+      lat?: string;
+      lon?: string;
+    }>;
+
+    const results: Array<{ name: string; region: string; latDeg: number; lonDeg: number }> = [];
+    if (Array.isArray(rawItems)) {
+      for (const item of rawItems) {
+        const latDeg = typeof item.lat === "string" ? Number.parseFloat(item.lat) : Number.NaN;
+        const lonDeg = typeof item.lon === "string" ? Number.parseFloat(item.lon) : Number.NaN;
+        if (
+          !Number.isFinite(latDeg) ||
+          latDeg < -90 ||
+          latDeg > 90 ||
+          !Number.isFinite(lonDeg) ||
+          lonDeg < -180 ||
+          lonDeg > 180
+        ) {
+          continue;
+        }
+        const displayParts = (item.display_name ?? "")
+          .split(",")
+          .map((p) => p.trim())
+          .filter((p) => p.length > 0);
+        const name = (item.name && item.name.trim()) || displayParts[0] || rawQuery;
+        const region =
+          displayParts.slice(1, 4).join(", ") ||
+          (item.display_name && item.display_name.trim()) ||
+          "OpenStreetMap";
+        results.push({ name, region, latDeg, lonDeg });
+      }
+    }
+
+    return res.json({ results });
+  } catch {
+    return res.json({ results: [] });
+  }
 });
 
 app.post("/api/missions", async (req, res) => {
@@ -345,11 +470,28 @@ app.post("/api/missions/:id/searchers", async (req, res) => {
 
 app.post("/api/missions/:id/relay/optimize", async (req, res) => {
   if (!requireGeminiRateLimit(req, res)) return;
+  const body = asPlainObject(req.body);
+  if (!body) return res.status(400).json({ error: "Request body must be a JSON object." });
+
   const existing = await ensureMission(req.params.id);
   if (!existing) return res.status(404).json({ error: "Mission not found" });
 
+  let hardwareProfile: RelayHardwareProfileId = "starlink_lora_vhf";
+  if (body.hardwareProfile !== undefined) {
+    if (
+      typeof body.hardwareProfile !== "string" ||
+      !VALID_RELAY_HARDWARE_PROFILES.has(body.hardwareProfile as RelayHardwareProfileId)
+    ) {
+      return res.status(400).json({
+        error:
+          'hardwareProfile must be one of "starlink_wifi", "starlink_outdoor_ap", or "starlink_lora_vhf".',
+      });
+    }
+    hardwareProfile = body.hardwareProfile as RelayHardwareProfileId;
+  }
+
   try {
-    const relay = missions.optimizeStarlinkRidgeRelay(existing.id);
+    const relay = missions.optimizeStarlinkRidgeRelay(existing.id, hardwareProfile);
     return res.json({
       relay,
       state: missions.serializeState(existing),
@@ -820,6 +962,208 @@ app.post("/api/missions/:id/drone-sweep", async (req, res) => {
   }
 });
 
+app.post("/api/missions/:id/drone-frame", async (req, res) => {
+  if (!requireMutationRateLimit(req, res)) return;
+  const body = asPlainObject(req.body);
+  if (!body) return res.status(400).json({ error: "Request body must be a JSON object." });
+
+  const existing = await ensureMission(req.params.id);
+  if (!existing) return res.status(404).json({ error: "Mission not found" });
+
+  const rawTelemetry = asPlainObject(body.telemetry);
+  if (
+    !rawTelemetry ||
+    !isFiniteLocalPoint(rawTelemetry.position) ||
+    typeof rawTelemetry.altitudeAglMeters !== "number" ||
+    !Number.isFinite(rawTelemetry.altitudeAglMeters) ||
+    rawTelemetry.altitudeAglMeters <= 0 ||
+    rawTelemetry.altitudeAglMeters > 5000
+  ) {
+    return res.status(400).json({
+      error:
+        "telemetry must contain finite position (eastMeters, northMeters) and positive altitudeAglMeters (<= 5000m).",
+    });
+  }
+
+  const optionalFiniteNumber = (obj: Record<string, unknown>, key: string): number | undefined | null => {
+    const val = obj[key];
+    if (val === undefined) return undefined;
+    if (typeof val !== "number" || !Number.isFinite(val)) return null;
+    return val;
+  };
+
+  const timeSec = optionalFiniteNumber(rawTelemetry, "timeSec");
+  const headingDeg = optionalFiniteNumber(rawTelemetry, "headingDeg");
+  const gimbalPitchDeg = optionalFiniteNumber(rawTelemetry, "gimbalPitchDeg");
+  const fovHorizontalDeg = optionalFiniteNumber(rawTelemetry, "fovHorizontalDeg");
+  const fovVerticalDeg = optionalFiniteNumber(rawTelemetry, "fovVerticalDeg");
+  const latDeg = optionalFiniteNumber(rawTelemetry, "latDeg");
+  const lonDeg = optionalFiniteNumber(rawTelemetry, "lonDeg");
+
+  if (
+    timeSec === null ||
+    headingDeg === null ||
+    gimbalPitchDeg === null ||
+    fovHorizontalDeg === null ||
+    fovVerticalDeg === null ||
+    latDeg === null ||
+    lonDeg === null ||
+    (fovHorizontalDeg !== undefined && (fovHorizontalDeg <= 0 || fovHorizontalDeg >= 180)) ||
+    (fovVerticalDeg !== undefined && (fovVerticalDeg <= 0 || fovVerticalDeg >= 180))
+  ) {
+    return res.status(400).json({
+      error: "telemetry timing, orientation, FOV, and geo fields must be finite numbers.",
+    });
+  }
+
+  if (body.isSimulatedFlight !== undefined && typeof body.isSimulatedFlight !== "boolean") {
+    return res.status(400).json({ error: "isSimulatedFlight must be a boolean." });
+  }
+  if (body.eraseEmptyFootprint !== undefined && typeof body.eraseEmptyFootprint !== "boolean") {
+    return res.status(400).json({ error: "eraseEmptyFootprint must be a boolean." });
+  }
+  if (body.resetStream !== undefined && typeof body.resetStream !== "boolean") {
+    return res.status(400).json({ error: "resetStream must be a boolean." });
+  }
+
+  let anomalies: IncomingFrameAnomalyBox[] | undefined;
+  if (body.anomalies !== undefined) {
+    if (!Array.isArray(body.anomalies)) {
+      return res.status(400).json({ error: "anomalies must be an array." });
+    }
+    if (body.anomalies.length > 64) {
+      return res.status(400).json({ error: "anomalies per frame cannot exceed 64 boxes." });
+    }
+    anomalies = [];
+    for (let i = 0; i < body.anomalies.length; i++) {
+      const item = asPlainObject(body.anomalies[i]);
+      if (
+        !item ||
+        typeof item.imageX !== "number" ||
+        !Number.isFinite(item.imageX) ||
+        item.imageX < 0 ||
+        item.imageX > 1 ||
+        typeof item.imageY !== "number" ||
+        !Number.isFinite(item.imageY) ||
+        item.imageY < 0 ||
+        item.imageY > 1
+      ) {
+        return res.status(400).json({
+          error: `anomalies[${i}] must contain finite imageX and imageY in [0, 1].`,
+        });
+      }
+      if (item.projectedPoint !== undefined && !isFiniteLocalPoint(item.projectedPoint)) {
+        return res.status(400).json({
+          error: `anomalies[${i}].projectedPoint must contain finite eastMeters and northMeters.`,
+        });
+      }
+      const boxFrameIdx = optionalFiniteNumber(item, "frameIndex");
+      const boxTimeSec = optionalFiniteNumber(item, "timeSec");
+      const widthNorm = optionalFiniteNumber(item, "widthNorm");
+      const heightNorm = optionalFiniteNumber(item, "heightNorm");
+      const colorContrastScore = optionalFiniteNumber(item, "colorContrastScore");
+      const pixelArea = optionalFiniteNumber(item, "pixelArea");
+      if (
+        boxFrameIdx === null ||
+        boxTimeSec === null ||
+        widthNorm === null ||
+        heightNorm === null ||
+        colorContrastScore === null ||
+        pixelArea === null
+      ) {
+        return res.status(400).json({
+          error: `anomalies[${i}] numeric fields must be finite numbers.`,
+        });
+      }
+      if (item.boxId !== undefined && typeof item.boxId !== "string") {
+        return res.status(400).json({ error: `anomalies[${i}].boxId must be a string.` });
+      }
+      if (item.labelHint !== undefined && typeof item.labelHint !== "string") {
+        return res.status(400).json({ error: `anomalies[${i}].labelHint must be a string.` });
+      }
+      if (item.cropDataUrl !== undefined && typeof item.cropDataUrl !== "string") {
+        return res.status(400).json({ error: `anomalies[${i}].cropDataUrl must be a string.` });
+      }
+
+      anomalies.push({
+        imageX: item.imageX,
+        imageY: item.imageY,
+        ...(typeof item.boxId === "string" ? { boxId: item.boxId } : {}),
+        ...(boxFrameIdx !== undefined ? { frameIndex: boxFrameIdx } : {}),
+        ...(boxTimeSec !== undefined ? { timeSec: boxTimeSec } : {}),
+        ...(widthNorm !== undefined ? { widthNorm } : {}),
+        ...(heightNorm !== undefined ? { heightNorm } : {}),
+        ...(colorContrastScore !== undefined ? { colorContrastScore } : {}),
+        ...(pixelArea !== undefined ? { pixelArea } : {}),
+        ...(item.projectedPoint ? { projectedPoint: item.projectedPoint } : {}),
+        ...(typeof item.labelHint === "string" ? { labelHint: item.labelHint } : {}),
+        ...(typeof item.cropDataUrl === "string" ? { cropDataUrl: item.cropDataUrl } : {}),
+      });
+    }
+  }
+
+  const telemetry: DroneTelemetrySample = {
+    timeSec: timeSec ?? (body.resetStream ? 0 : existing.droneFramesParsed * 0.5),
+    position: {
+      eastMeters: rawTelemetry.position.eastMeters,
+      northMeters: rawTelemetry.position.northMeters,
+    },
+    altitudeAglMeters: rawTelemetry.altitudeAglMeters,
+    headingDeg: headingDeg ?? 0,
+    gimbalPitchDeg: gimbalPitchDeg ?? -82,
+    fovHorizontalDeg: fovHorizontalDeg ?? 78,
+    fovVerticalDeg: fovVerticalDeg ?? 50,
+    ...(latDeg !== undefined ? { latDeg } : {}),
+    ...(lonDeg !== undefined ? { lonDeg } : {}),
+  };
+
+  try {
+    const result = await missions.ingestDroneFrame(
+      existing.id,
+      {
+        telemetry,
+        anomalies,
+        isSimulatedFlight: body.isSimulatedFlight,
+        eraseEmptyFootprint: body.eraseEmptyFootprint,
+        resetStream: body.resetStream,
+      },
+      gemini
+    );
+    return res.json(result);
+  } catch (err) {
+    return handleRouteError(res, err, "Drone frame ingest failed");
+  }
+});
+
+app.post("/api/missions/:id/drone-tracks/:trackId/accept", async (req, res) => {
+  if (!requireMutationRateLimit(req, res)) return;
+  const existing = await ensureMission(req.params.id);
+  if (!existing) return res.status(404).json({ error: "Mission not found" });
+
+  const trackId = req.params.trackId.trim();
+  if (!trackId) {
+    return res.status(400).json({ error: "trackId is required." });
+  }
+
+  try {
+    const result = missions.acceptDroneTrack(existing.id, trackId);
+    return res.json(result);
+  } catch (err) {
+    return handleRouteError(res, err, "Could not accept drone track");
+  }
+});
+
+app.get("/api/missions/:id/drone-flight-plan", async (req, res) => {
+  const existing = await ensureMission(req.params.id);
+  if (!existing) return res.status(404).json({ error: "Mission not found" });
+
+  try {
+    return res.json(missions.getDroneFlightPlan(existing.id));
+  } catch (err) {
+    return handleRouteError(res, err, "Failed to compute drone flight plan");
+  }
+});
+
 app.post("/api/missions/:id/ics-briefing", async (req, res) => {
   if (!requireGeminiRateLimit(req, res)) return;
   const existing = await ensureMission(req.params.id);
@@ -831,9 +1175,9 @@ app.post("/api/missions/:id/ics-briefing", async (req, res) => {
     : "Searching primary drainage corridor.";
   const relaySummary = existing.relaySummary
     ? existing.relayDeployed
-      ? `Confirmed Starlink Mini ridge relay deployed at ${existing.relaySummary.recommendedPoint.eastMeters}m E, ${existing.relaySummary.recommendedPoint.northMeters}m N covering ${existing.relaySummary.optimizedCoveragePct.toFixed(0)} percent of active POA.`
-      : `Recommended Starlink Mini ridge relay at ${existing.relaySummary.recommendedPoint.eastMeters}m E, ${existing.relaySummary.recommendedPoint.northMeters}m N (pending commander confirmation; projected ${existing.relaySummary.optimizedCoveragePct.toFixed(0)} percent active POA coverage).`
-    : "Run Starlink Ridge Relay Optimizer to eliminate canyon cell dead zones.";
+      ? `Confirmed ${existing.relaySummary.hardwareLabel} (${existing.relaySummary.maxRangeMeters}m LOS) deployed at ${existing.relaySummary.recommendedPoint.eastMeters}m E, ${existing.relaySummary.recommendedPoint.northMeters}m N covering ${existing.relaySummary.optimizedCoveragePct.toFixed(0)} percent of active POA.`
+      : `Recommended ${existing.relaySummary.hardwareLabel} (${existing.relaySummary.maxRangeMeters}m LOS) at ${existing.relaySummary.recommendedPoint.eastMeters}m E, ${existing.relaySummary.recommendedPoint.northMeters}m N (pending commander confirmation; projected ${existing.relaySummary.optimizedCoveragePct.toFixed(0)} percent active POA coverage).`
+    : "Run Ridge Relay Optimizer to eliminate canyon cell dead zones.";
 
   try {
     const briefing = await gemini.generateIcsBriefing({

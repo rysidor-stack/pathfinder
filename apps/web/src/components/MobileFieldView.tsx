@@ -136,8 +136,11 @@ export const MobileFieldView: React.FC<MobileFieldViewProps> = ({
   const [offlineQueue, setOfflineQueue] = useState<QueuedOfflineRecord[]>([]);
   const [activeRecord, setActiveRecord] = useState<QueuedOfflineRecord | null>(null);
   const [offlineQrSvg, setOfflineQrSvg] = useState<string>("");
+  const [showQrBackup, setShowQrBackup] = useState(false);
   const [syncingQueue, setSyncingQueue] = useState(false);
   const [copiedPacket, setCopiedPacket] = useState(false);
+  const [autoFlushBanner, setAutoFlushBanner] = useState<string | null>(null);
+  const [reconnectSeq, setReconnectSeq] = useState(0);
 
   const [statusMsg, setStatusMsg] = useState("Connected to HQ Swarm Room · Ready for field sweep");
 
@@ -148,11 +151,23 @@ export const MobileFieldView: React.FC<MobileFieldViewProps> = ({
   ambientDbRef.current = ambientDb;
   const isOfflineRef = useRef(isOffline);
   isOfflineRef.current = isOffline;
+  const airplaneSimRef = useRef(airplaneSim);
+  airplaneSimRef.current = airplaneSim;
   const outOfMissionAreaRef = useRef(outOfMissionArea);
   outOfMissionAreaRef.current = outOfMissionArea;
   const nightRedRef = useRef(nightRed);
   nightRedRef.current = nightRed;
+  const activeRecordRef = useRef(activeRecord);
+  activeRecordRef.current = activeRecord;
+  const offlineQueueRef = useRef(offlineQueue);
+  offlineQueueRef.current = offlineQueue;
   const clockOffsetMsRef = useRef<number>(0);
+
+  const prevOfflineRef = useRef<boolean>(isOffline);
+  const awaitingReconnectFlushRef = useRef<boolean>(false);
+  const syncingQueueRef = useRef<boolean>(false);
+  const autoFlushInFlightRef = useRef<boolean>(false);
+  const queueHydratedRef = useRef<boolean>(false);
 
   const gpsFixInitializedRef = useRef(false);
   const lastBreadcrumbAnchorRef = useRef<{ eastMeters: number; northMeters: number } | null>(null);
@@ -190,7 +205,7 @@ export const MobileFieldView: React.FC<MobileFieldViewProps> = ({
         });
         if (res.ok) onMissionUpdate(await res.json());
       } catch {
-        setStatusMsg("Network unreachable — buffering breadcrumbs locally for PF2 Offline & QR sync.");
+        setStatusMsg("Network unreachable — buffering locally in IndexedDB for auto-sync & PF2 Satellite Text.");
       }
     },
     [callsign, mission.id, onMissionUpdate, searcherId]
@@ -199,6 +214,7 @@ export const MobileFieldView: React.FC<MobileFieldViewProps> = ({
   const refreshOfflineQueue = useCallback(
     async (selectEventId?: string) => {
       const records = await listOfflineRecords(mission.id);
+      queueHydratedRef.current = true;
       setOfflineQueue(records);
       if (selectEventId) {
         const match = records.find((r) => r.eventId === selectEventId) ?? null;
@@ -239,17 +255,29 @@ export const MobileFieldView: React.FC<MobileFieldViewProps> = ({
     };
   }, [activeRecord?.packet, nightRed]);
 
-  // Real browser navigator.onLine listener
+  // Real browser navigator.onLine listener (triggers automatic background queue flush on reconnect)
   useEffect(() => {
     const handleOnline = () => {
       setBrowserOnline(true);
-      if (!airplaneSim) {
-        setStatusMsg("Browser connectivity restored — ready to sync queued PF2 packets to HQ.");
+      if (!airplaneSimRef.current) {
+        isOfflineRef.current = false;
+        awaitingReconnectFlushRef.current = true;
+        setReconnectSeq((n) => n + 1);
+        void syncTelemetryToHq(posRef.current, ambientDbRef.current);
+        const hasPending = offlineQueueRef.current.some((r) => !r.synced);
+        setStatusMsg(
+          hasPending
+            ? "Signal restored — auto-flushing queued PF2 packet(s) to HQ..."
+            : "Browser connectivity restored — connected to HQ Swarm Room."
+        );
       }
     };
     const handleOffline = () => {
       setBrowserOnline(false);
-      setStatusMsg("Browser offline detected — buffering tracks locally for PF2 & offline QR handoff.");
+      isOfflineRef.current = true;
+      awaitingReconnectFlushRef.current = false;
+      setAutoFlushBanner(null);
+      setStatusMsg("Browser offline detected — buffering tracks in IndexedDB for auto-sync & PF2 Satellite Text.");
     };
     window.addEventListener("online", handleOnline);
     window.addEventListener("offline", handleOffline);
@@ -257,7 +285,7 @@ export const MobileFieldView: React.FC<MobileFieldViewProps> = ({
       window.removeEventListener("online", handleOnline);
       window.removeEventListener("offline", handleOffline);
     };
-  }, [airplaneSim]);
+  }, [syncTelemetryToHq]);
 
   // Initial telemetry registration + best-effort NTP WebSocket clock offset sync + clean unmount teardown
   useEffect(() => {
@@ -288,17 +316,27 @@ export const MobileFieldView: React.FC<MobileFieldViewProps> = ({
   }, []);
 
   const toggleAirplaneSim = () => {
-    setAirplaneSim((prev) => {
-      const next = !prev;
-      isOfflineRef.current = next || !browserOnline;
-      if (next) {
-        setStatusMsg("Offline Mode (Airplane Sim) ON — zero network calls; encode PF2 & local QR offline.");
-      } else if (browserOnline) {
-        setStatusMsg("Online mode restored — ready to sync queued PF2 packets to HQ.");
-        void syncTelemetryToHq(posRef.current, ambientDbRef.current);
-      }
-      return next;
-    });
+    const next = !airplaneSimRef.current;
+    airplaneSimRef.current = next;
+    isOfflineRef.current = next || !browserOnline;
+    setAirplaneSim(next);
+    if (next) {
+      awaitingReconnectFlushRef.current = false;
+      setAutoFlushBanner(null);
+      setStatusMsg(
+        "Offline Mode (Airplane Sim) ON — zero network calls; queuing locally for auto-sync & PF2 Satellite Text."
+      );
+    } else if (browserOnline) {
+      awaitingReconnectFlushRef.current = true;
+      setReconnectSeq((n) => n + 1);
+      const hasPending = offlineQueueRef.current.some((r) => !r.synced);
+      setStatusMsg(
+        hasPending
+          ? "Signal restored — auto-flushing queued PF2 packet(s) to HQ..."
+          : "Online mode restored — connected to HQ Swarm Room."
+      );
+      void syncTelemetryToHq(posRef.current, ambientDbRef.current);
+    }
   };
 
   const toggleLiveGps = () => {
@@ -482,7 +520,7 @@ export const MobileFieldView: React.FC<MobileFieldViewProps> = ({
 
     if (isOfflineRef.current) {
       setStatusMsg(
-        `SIM demo step (${dE}m E, ${dN}m N) buffered locally while offline — tap Encode Offline PF2 & QR.`
+        `SIM demo step (${dE}m E, ${dN}m N) buffered locally while offline — tap Encode PF2 Text.`
       );
       return;
     }
@@ -688,11 +726,12 @@ export const MobileFieldView: React.FC<MobileFieldViewProps> = ({
     const svg = await renderOfflineQrSvg(
       encoded.packet,
       nightRedRef.current
-        ? { darkColor: "#0a0000", lightColor: "#dc1414", margin: 1 }
+        ? { darkColor: "#dc1414", lightColor: "#060000", margin: 1 }
         : { darkColor: "#0B1218", lightColor: "#FFFFFF", margin: 1 }
     );
     setOfflineQrSvg(svg);
     setActiveRecord(record);
+    setAutoFlushBanner(null);
     await refreshOfflineQueue(eventId);
     return { encoded, record };
   };
@@ -712,7 +751,7 @@ export const MobileFieldView: React.FC<MobileFieldViewProps> = ({
         setCluePhotoMimeType(undefined);
         if (cameraInputRef.current) cameraInputRef.current.value = "";
         setStatusMsg(
-          `Offline clue queued as PF2 (${encoded.gsm7Septets}/160 GSM-7 septets, ${record.eventId}) with local QR.`
+          `Offline clue queued as PF2 (${encoded.gsm7Septets}/160 GSM-7 septets, ${record.eventId}) — will auto-flush on reconnect.`
         );
         return;
       }
@@ -763,7 +802,7 @@ export const MobileFieldView: React.FC<MobileFieldViewProps> = ({
         setStatusMsg("Could not evaluate clue — check server connection or switch to Offline Mode.");
       }
     } catch {
-      setStatusMsg("Network error submitting clue — enable Offline Mode to queue as PF2 + QR.");
+      setStatusMsg("Network error submitting clue — enable Offline Mode to queue as PF2 Satellite Text.");
     } finally {
       setClueSubmitting(false);
     }
@@ -779,7 +818,7 @@ export const MobileFieldView: React.FC<MobileFieldViewProps> = ({
           ? ` · trimmed ${encoded.truncatedWaypoints} oldest delta(s)`
           : "";
       setStatusMsg(
-        `Encoded PF2 (${encoded.gsm7Septets}/160 GSM-7 septets · ${record.eventId}${trimNote}) — saved to IndexedDB & local offline QR rendered.`
+        `Encoded PF2 (${encoded.gsm7Septets}/160 GSM-7 septets · ${record.eventId}${trimNote}) — saved to IndexedDB for auto-sync & Satellite Text.`
       );
     } catch (err) {
       setStatusMsg(
@@ -793,84 +832,141 @@ export const MobileFieldView: React.FC<MobileFieldViewProps> = ({
     try {
       await navigator.clipboard.writeText(activeRecord.packet);
       setCopiedPacket(true);
-      setStatusMsg(`Copied PF2 packet (${activeRecord.gsm7Septets}/160 GSM-7 septets) to clipboard.`);
+      setStatusMsg(`Copied PF2 Satellite Text (${activeRecord.gsm7Septets}/160 GSM-7 septets) to clipboard.`);
       setTimeout(() => setCopiedPacket(false), 1800);
     } catch {
       setStatusMsg("Clipboard permission unavailable — select and copy the PF2 text box directly.");
     }
   };
 
-  const handleSyncQueuedPackets = async () => {
-    if (syncingQueue) return;
-    if (isOfflineRef.current) {
-      setStatusMsg("Offline Mode active — disable Airplane Sim / restore connectivity to sync to HQ.");
-      return;
-    }
-
-    const pending = offlineQueue.filter((r) => !r.synced);
-    const targets = pending.length > 0 ? pending : activeRecord ? [activeRecord] : [];
-    if (targets.length === 0) {
-      setStatusMsg("No queued PF2 packets to sync — tap Encode Offline PF2 & QR first.");
-      return;
-    }
-
-    const isRetryDedupCheck = pending.length === 0;
-    setSyncingQueue(true);
-    try {
-      let syncedCountNow = 0;
-      let dedupCountNow = 0;
-      let totalDeltaPos = 0;
-
-      for (const rec of targets) {
-        const res = await fetch(`/api/missions/${encodeURIComponent(mission.id)}/satellite-packet`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ packet: rec.packet }),
-        });
-        if (!res.ok) {
-          const errData = (await res.json().catch(() => ({}))) as { error?: string };
-          setStatusMsg(errData.error ?? `HQ rejected PF2 packet ${rec.eventId}.`);
-          return;
+  const syncQueuedPacketsToHq = useCallback(
+    async (opts?: { autoFlush?: boolean }) => {
+      const isAutoFlush = Boolean(opts?.autoFlush);
+      if (syncingQueueRef.current) return;
+      if (isOfflineRef.current) {
+        if (!isAutoFlush) {
+          setStatusMsg("Offline Mode active — disable Airplane Sim / restore connectivity to sync to HQ.");
         }
-        const data = (await res.json()) as {
-          merged?: { deltaPos?: number; duplicate?: boolean; eventId?: string };
-          state?: MissionState;
-        };
-        if (data.state) onMissionUpdate(data.state);
-        await markRecordSynced(rec.eventId);
+        return;
+      }
 
-        const isDuplicate = Boolean(data.merged?.duplicate) || (isRetryDedupCheck && (data.merged?.deltaPos ?? 0) === 0);
-        if (isDuplicate) {
-          dedupCountNow += 1;
+      const latestRecords = await listOfflineRecords(mission.id);
+      const pending = latestRecords.filter((r) => !r.synced);
+      const targets = isAutoFlush
+        ? pending
+        : pending.length > 0
+          ? pending
+          : activeRecordRef.current
+            ? [activeRecordRef.current]
+            : [];
+
+      if (targets.length === 0) {
+        if (!isAutoFlush) {
+          setStatusMsg("No queued PF2 packets to sync — tap Encode PF2 Text first.");
+        }
+        return;
+      }
+
+      const isRetryDedupCheck = !isAutoFlush && pending.length === 0;
+      syncingQueueRef.current = true;
+      setSyncingQueue(true);
+      try {
+        let syncedCountNow = 0;
+        let dedupCountNow = 0;
+        let totalDeltaPos = 0;
+
+        for (const rec of targets) {
+          const res = await fetch(`/api/missions/${encodeURIComponent(mission.id)}/satellite-packet`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ packet: rec.packet }),
+          });
+          if (!res.ok) {
+            const errData = (await res.json().catch(() => ({}))) as { error?: string };
+            setStatusMsg(errData.error ?? `HQ rejected PF2 packet ${rec.eventId}.`);
+            return;
+          }
+          const data = (await res.json()) as {
+            merged?: { deltaPos?: number; duplicate?: boolean; eventId?: string };
+            state?: MissionState;
+          };
+          if (data.state) onMissionUpdate(data.state);
+          await markRecordSynced(rec.eventId);
+
+          const isDuplicate =
+            Boolean(data.merged?.duplicate) || (isRetryDedupCheck && (data.merged?.deltaPos ?? 0) === 0);
+          if (isDuplicate) {
+            dedupCountNow += 1;
+          } else {
+            syncedCountNow += 1;
+            totalDeltaPos += data.merged?.deltaPos ?? 0;
+          }
+        }
+
+        await refreshOfflineQueue(activeRecordRef.current?.eventId);
+
+        const totalProcessed = syncedCountNow + dedupCountNow;
+        if (isAutoFlush && totalProcessed > 0) {
+          const msg = `Signal restored — auto-flushed ${totalProcessed} queued PF2 packet(s) to HQ (exact-once verified).`;
+          setAutoFlushBanner(msg);
+          setStatusMsg(msg);
+        } else if (dedupCountNow > 0 && syncedCountNow === 0) {
+          setStatusMsg(
+            `Exact-once deduplication verified on retry (${targets[0]!.eventId}): 0.00% duplicate POS added.`
+          );
         } else {
-          syncedCountNow += 1;
-          totalDeltaPos += data.merged?.deltaPos ?? 0;
+          const dedupSuffix = dedupCountNow > 0 ? ` · ${dedupCountNow} duplicate skipped` : "";
+          setStatusMsg(
+            `Synced ${syncedCountNow} queued PF2 packet${syncedCountNow === 1 ? "" : "s"} to HQ (+${(
+              totalDeltaPos * 100
+            ).toFixed(2)}% POS${dedupSuffix}).`
+          );
         }
+      } catch {
+        setStatusMsg("HQ sync failed — packets remain safely persisted in IndexedDB.");
+      } finally {
+        syncingQueueRef.current = false;
+        setSyncingQueue(false);
       }
+    },
+    [mission.id, onMissionUpdate, refreshOfflineQueue]
+  );
 
-      await refreshOfflineQueue(activeRecord?.eventId);
+  const pendingCount = offlineQueue.filter((r) => !r.synced).length;
+  const syncedCount = offlineQueue.length - pendingCount;
 
-      if (dedupCountNow > 0 && syncedCountNow === 0) {
-        setStatusMsg(
-          `Exact-once deduplication verified on retry (${targets[0]!.eventId}): 0.00% duplicate POS added.`
-        );
-      } else {
-        const dedupSuffix = dedupCountNow > 0 ? ` · ${dedupCountNow} duplicate skipped` : "";
-        setStatusMsg(
-          `Synced ${syncedCountNow} queued PF2 packet${syncedCountNow === 1 ? "" : "s"} to HQ (+${(
-            totalDeltaPos * 100
-          ).toFixed(2)}% POS${dedupSuffix}).`
-        );
-      }
-    } catch {
-      setStatusMsg("HQ sync failed — packets remain safely persisted in IndexedDB.");
-    } finally {
-      setSyncingQueue(false);
+  // Auto-flush IndexedDB offline queue in the background whenever connectivity returns
+  useEffect(() => {
+    const reconnectedNow = prevOfflineRef.current && !isOffline;
+    prevOfflineRef.current = isOffline;
+
+    if (isOffline) {
+      awaitingReconnectFlushRef.current = false;
+      return;
     }
-  };
+
+    if (reconnectedNow) {
+      awaitingReconnectFlushRef.current = true;
+    }
+
+    if (!awaitingReconnectFlushRef.current) {
+      return;
+    }
+
+    if (pendingCount > 0 && !autoFlushInFlightRef.current && !syncingQueueRef.current) {
+      awaitingReconnectFlushRef.current = false;
+      autoFlushInFlightRef.current = true;
+      void syncQueuedPacketsToHq({ autoFlush: true }).finally(() => {
+        autoFlushInFlightRef.current = false;
+      });
+    } else if (pendingCount === 0 && queueHydratedRef.current) {
+      awaitingReconnectFlushRef.current = false;
+    }
+  }, [isOffline, pendingCount, reconnectSeq, syncQueuedPacketsToHq]);
 
   const handleClearSynced = async () => {
     await clearSyncedRecords(mission.id);
+    setAutoFlushBanner(null);
     await refreshOfflineQueue();
     setStatusMsg("Cleared synced PF2 records from IndexedDB.");
   };
@@ -881,8 +977,6 @@ export const MobileFieldView: React.FC<MobileFieldViewProps> = ({
   const spacing = myAssignment?.recommendedSpacingMeters ?? 78;
   const sweepW = myEnvelope?.effectiveSweepWidthMeters ?? 92;
 
-  const pendingCount = offlineQueue.filter((r) => !r.synced).length;
-  const syncedCount = offlineQueue.length - pendingCount;
   const canSubmitClue = clueNote.trim().length > 0 && !clueSubmitting;
 
   return (
@@ -1252,14 +1346,14 @@ export const MobileFieldView: React.FC<MobileFieldViewProps> = ({
           />
         </section>
 
-        {/* True Disconnected Offline Mode: PF2 GSM-7 + IndexedDB Persistence + Local Offline QR */}
+        {/* Modern Disconnected Sync: Auto-Flush IndexedDB Queue + ≤160-Septet PF2 Satellite Text + Collapsible Local QR Backup */}
         <section className="section-card">
           <div className="section-head">
             <span className="section-title">
-              {isOffline ? <WifiOff size={14} /> : <Wifi size={14} />} Offline PF2 &amp; Local QR
+              {isOffline ? <WifiOff size={14} /> : <Wifi size={14} />} Offline Auto-Sync &amp; Satellite Text
             </span>
             <span className="section-meta">
-              {activeRecord ? `${activeRecord.gsm7Septets} / 160 septets` : "0 / 160 septets"}
+              {activeRecord ? `${activeRecord.gsm7Septets}/160 GSM-7` : "0/160 GSM-7"}
             </span>
           </div>
 
@@ -1292,115 +1386,210 @@ export const MobileFieldView: React.FC<MobileFieldViewProps> = ({
             </span>
           </button>
 
+          {autoFlushBanner && (
+            <div
+              role="status"
+              style={{
+                display: "flex",
+                alignItems: "flex-start",
+                gap: "7px",
+                padding: "8px 10px",
+                borderRadius: "var(--radius-sm)",
+                fontFamily: "var(--font-mono)",
+                fontSize: "10.5px",
+                lineHeight: 1.35,
+                fontWeight: 600,
+                ...(nightRed
+                  ? {
+                      background: "rgba(28, 3, 3, 0.96)",
+                      border: "1px solid rgba(220, 24, 24, 0.7)",
+                      color: "#ff2222",
+                    }
+                  : {
+                      background: "rgba(46, 196, 134, 0.14)",
+                      border: "1px solid rgba(46, 196, 134, 0.5)",
+                      color: "#a7f3d0",
+                    }),
+              }}
+            >
+              <Check size={14} style={{ flexShrink: 0, marginTop: "1px" }} />
+              <span>{autoFlushBanner}</span>
+            </div>
+          )}
+
           <div
             style={{
               display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: "8px",
+              flexDirection: "column",
+              gap: "3px",
               fontFamily: "var(--font-mono)",
-              fontSize: "10.5px",
+              fontSize: "10px",
               color: "var(--ink-secondary)",
             }}
           >
-            <span>
-              Queue (IndexedDB): <strong style={{ color: "var(--ink-primary)" }}>{offlineQueue.length}</strong>{" "}
-              ({pendingCount} pending · {syncedCount} synced)
-            </span>
-            {syncedCount > 0 && (
-              <button
-                type="button"
-                className="btn"
-                style={{ padding: "3px 6px", fontSize: "10px" }}
-                onClick={handleClearSynced}
-              >
-                <Trash2 size={11} /> Clear Synced
-              </button>
-            )}
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: "8px",
+                fontSize: "10.5px",
+              }}
+            >
+              <span style={{ minWidth: 0, flex: "1 1 auto", lineHeight: 1.35 }}>
+                Auto-Sync Queue (IndexedDB):{" "}
+                <strong style={{ color: "var(--ink-primary)" }}>{offlineQueue.length}</strong> ({pendingCount} pending
+                {" · "}
+                {syncedCount} synced)
+              </span>
+              {syncedCount > 0 && (
+                <button
+                  type="button"
+                  className="btn"
+                  style={{
+                    padding: "4px 9px",
+                    fontSize: "10px",
+                    flexShrink: 0,
+                    whiteSpace: "nowrap",
+                  }}
+                  onClick={handleClearSynced}
+                >
+                  <Trash2 size={11} /> Clear Synced
+                </button>
+              )}
+            </div>
+            <div style={{ color: "var(--ink-muted)" }}>
+              Persists across reloads · auto-flushes to HQ when signal returns (exact-once).
+            </div>
           </div>
 
           <div className="btn-row">
             <button type="button" className="btn" onClick={handleEncodeOfflinePf2}>
-              <Satellite size={14} /> Encode Offline PF2 &amp; QR
+              <Satellite size={14} /> Encode PF2 Text
             </button>
             <button
               type="button"
               className="btn btn-signal"
               disabled={isOffline || syncingQueue || (pendingCount === 0 && !activeRecord)}
-              onClick={handleSyncQueuedPackets}
+              onClick={() => void syncQueuedPacketsToHq()}
             >
               <RefreshCw size={14} />
               {syncingQueue
                 ? "Syncing..."
                 : pendingCount > 0
-                  ? `Sync Queued Packet to HQ (${pendingCount})`
-                  : "Sync Queued Packet to HQ"}
+                  ? `Sync Now (${pendingCount})`
+                  : "Sync to HQ"}
             </button>
           </div>
 
           {!activeRecord && (
-            <div style={{ fontSize: "10.5px", color: "var(--ink-secondary)" }}>
-              Tap Encode Offline PF2 &amp; QR to persist a ≤160 GSM-7 septet packet into IndexedDB and render a zero-network scannable QR code.
+            <div style={{ fontSize: "10.5px", lineHeight: 1.4, color: "var(--ink-secondary)" }}>
+              Tap <strong>Encode PF2 Text</strong> to queue a ≤160 GSM-7 septet micro-packet (fits 1 Starlink
+              Direct-to-Cell, Apple Satellite, or LoRa message) in IndexedDB.
             </div>
           )}
 
           {activeRecord && (
             <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
-              <div className="qr-box" style={nightRed ? { background: "var(--bg-surface)" } : undefined}>
-                {offlineQrSvg ? (
-                  <div
-                    className="qr-svg"
-                    style={{ width: "108px", height: "108px" }}
-                    aria-label={`Offline PF2 QR code for event ${activeRecord.eventId}`}
-                    dangerouslySetInnerHTML={{ __html: offlineQrSvg }}
-                  />
-                ) : (
-                  <div
-                    className="qr-svg"
-                    style={{
-                      width: "108px",
-                      height: "108px",
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "center",
-                    }}
-                  >
-                    <QrCode size={28} />
-                  </div>
-                )}
-                <div
-                  style={{
-                    flex: 1,
-                    minWidth: 0,
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: "5px",
-                    fontFamily: "var(--font-mono)",
-                    fontSize: "10px",
-                    color: "var(--ink-secondary)",
-                  }}
-                >
-                  <div style={{ color: "var(--ink-primary)", fontWeight: 700 }}>
-                    {activeRecord.eventId} · {activeRecord.synced ? "SYNCED" : "QUEUED OFFLINE"}
-                  </div>
-                  <div>{activeRecord.summary}</div>
-                  <div>
-                    ID: {searcherId} ({activeRecord.gsm7Septets}/160 GSM-7)
-                  </div>
-                  <button
-                    type="button"
-                    className="btn"
-                    style={{ padding: "4px 8px", fontSize: "10.5px", alignSelf: "flex-start" }}
-                    onClick={handleCopyPacket}
-                  >
-                    {copiedPacket ? <Check size={12} /> : <Copy size={12} />}
-                    {copiedPacket ? "Copied PF2" : "Copy PF2"}
-                  </button>
-                </div>
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: "8px",
+                  fontFamily: "var(--font-mono)",
+                  fontSize: "10px",
+                  color: "var(--ink-secondary)",
+                }}
+              >
+                <span style={{ color: "var(--ink-primary)", fontWeight: 700 }}>
+                  {activeRecord.eventId} · {activeRecord.synced ? "SYNCED" : "QUEUED OFFLINE"}
+                </span>
+                <span>
+                  {activeRecord.gsm7Septets}/160 GSM-7 · 1 Sat SMS
+                </span>
               </div>
+              <div style={{ fontFamily: "var(--font-mono)", fontSize: "10px", color: "var(--ink-muted)" }}>
+                {activeRecord.summary} · {searcherId}
+              </div>
+
               <div className="packet-code" aria-label="Encoded PF2 offline packet">
                 {activeRecord.packet}
               </div>
+
+              <div className="btn-row">
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ fontSize: "10.5px" }}
+                  onClick={handleCopyPacket}
+                >
+                  {copiedPacket ? <Check size={12} /> : <Copy size={12} />}
+                  {copiedPacket ? "Copied PF2 Text" : "Copy PF2 Text"}
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ fontSize: "10.5px" }}
+                  aria-expanded={showQrBackup}
+                  onClick={() => setShowQrBackup((prev) => !prev)}
+                >
+                  <QrCode size={12} />
+                  {showQrBackup ? "Hide Local QR Backup" : "Show Local QR Backup"}
+                </button>
+              </div>
+
+              {showQrBackup && (
+                <div
+                  className="qr-box"
+                  style={
+                    nightRed
+                      ? { background: "#060000", borderColor: "var(--border-strong)" }
+                      : undefined
+                  }
+                >
+                  {offlineQrSvg ? (
+                    <div
+                      className="qr-svg"
+                      style={{ width: "108px", height: "108px" }}
+                      aria-label={`Offline PF2 QR code for event ${activeRecord.eventId}`}
+                      dangerouslySetInnerHTML={{ __html: offlineQrSvg }}
+                    />
+                  ) : (
+                    <div
+                      className="qr-svg"
+                      style={{
+                        width: "108px",
+                        height: "108px",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                      }}
+                    >
+                      <QrCode size={28} />
+                    </div>
+                  )}
+                  <div
+                    style={{
+                      flex: 1,
+                      minWidth: 0,
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: "4px",
+                      fontFamily: "var(--font-mono)",
+                      fontSize: "10px",
+                      color: "var(--ink-secondary)",
+                    }}
+                  >
+                    <div style={{ color: "var(--ink-primary)", fontWeight: 700 }}>
+                      Zero-Network Local QR Backup
+                    </div>
+                    <div style={{ lineHeight: 1.35 }}>
+                      Optical phone-to-HQ fallback when cell, Starlink Direct-to-Cell, and LoRa are all unavailable.
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </section>
